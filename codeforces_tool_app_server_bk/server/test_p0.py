@@ -265,3 +265,64 @@ def test_predict_contest_rating_endpoint_with_mocked_standings():
         # Performance must exceed newRating for a big overperformance
         assert body["performance"] > body["newRating"]
 
+
+def test_gemini_503_triggers_automatic_model_fallback():
+    class FakeResp:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+            self.text = str(body)
+
+        def json(self):
+            return self._body
+
+    called_urls = []
+
+    def fake_post(url, params=None, json=None, timeout=None):
+        called_urls.append(url)
+        if "gemini-helium" in url:
+            return FakeResp(
+                503,
+                {"error": {"message": "This model is currently experiencing high demand."}},
+            )
+        return FakeResp(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "internal thought", "thought": True},
+                                {"text": "Fallback answer worked!"},
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    old_key = os.environ.get("GEMINI_API_KEY")
+    old_model = os.environ.get("GEMINI_MODEL")
+    try:
+        os.environ["GEMINI_API_KEY"] = "test-live-key"
+        os.environ["GEMINI_MODEL"] = "gemini-helium"
+        with patch("ai_service.requests.post", side_effect=fake_post):
+            reply = ai_service.call_gemini(
+                system_instruction="Coach",
+                user_message="How am I doing?",
+            )
+        assert reply == "Fallback answer worked!"
+        assert len(called_urls) == 2
+        assert "gemini-helium" in called_urls[0]
+        assert "gemini-4-hydrogen" in called_urls[1]
+    finally:
+        if old_key is None:
+            os.environ.pop("GEMINI_API_KEY", None)
+        else:
+            os.environ["GEMINI_API_KEY"] = old_key
+        if old_model is None:
+            os.environ.pop("GEMINI_MODEL", None)
+        else:
+            os.environ["GEMINI_MODEL"] = old_model
+
+

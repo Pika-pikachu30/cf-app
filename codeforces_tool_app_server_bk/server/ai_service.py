@@ -16,6 +16,17 @@ _PLACEHOLDER_KEYS = {
 }
 
 
+_DEFAULT_FALLBACK_MODELS = [
+    "gemini-helium",
+    "gemini-4-hydrogen",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+]
+
+_TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+
+
 class AIConfigError(Exception):
     """Raised when GEMINI_API_KEY is missing or unconfigured on the server."""
 
@@ -24,7 +35,7 @@ class AIRequestError(Exception):
     """Raised when the upstream Gemini API call fails."""
 
 
-def _get_gemini_config() -> tuple[str, str, str]:
+def _get_gemini_config() -> tuple[str, list[str], str]:
     # Reload .env on live server requests so edits take effect without restarting uvicorn
     if not os.environ.get("PYTEST_CURRENT_TEST"):
         env_path = os.path.join(os.path.dirname(__file__), ".env")
@@ -37,13 +48,30 @@ def _get_gemini_config() -> tuple[str, str, str]:
             "AI features are not configured on the server. "
             "Set a valid GEMINI_API_KEY in server/.env."
         )
-    model = (
+    primary = (
         os.environ.get("GEMINI_MODEL", "gemini-helium")
         .strip()
         .strip('"')
         .strip("'")
         or "gemini-helium"
     )
+
+    raw_fallbacks = os.environ.get("GEMINI_FALLBACK_MODELS", "").strip()
+    if raw_fallbacks:
+        fallbacks = [
+            m.strip().strip('"').strip("'")
+            for m in raw_fallbacks.split(",")
+            if m.strip()
+        ]
+    else:
+        fallbacks = list(_DEFAULT_FALLBACK_MODELS)
+
+    # Deduplicate while preserving primary first, then fallbacks
+    model_chain: list[str] = []
+    for m in [primary, *fallbacks]:
+        if m and m not in model_chain:
+            model_chain.append(m)
+
     thinking_level = (
         os.environ.get("GEMINI_THINKING_LEVEL", "MEDIUM")
         .strip()
@@ -51,7 +79,7 @@ def _get_gemini_config() -> tuple[str, str, str]:
         .strip("'")
         .upper()
     )
-    return api_key, model, thinking_level
+    return api_key, model_chain, thinking_level
 
 
 def build_gemini_contents(
@@ -113,23 +141,21 @@ def _supports_thinking_level(model: str) -> bool:
     )
 
 
-def call_gemini(
+def _build_payload(
     *,
     system_instruction: str,
-    user_message: str,
-    history: list[dict[str, str]] | None = None,
-    timeout: int = 120,
-) -> str:
-    api_key, model, thinking_level = _get_gemini_config()
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{model}:generateContent"
-    )
-    contents = build_gemini_contents(history or [], user_message)
+    contents: list[dict[str, Any]],
+    model: str,
+    thinking_level: str,
+    include_thinking_config: bool = True,
+) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "system_instruction": {"parts": [{"text": system_instruction}]},
         "contents": contents,
     }
+    if not include_thinking_config:
+        return payload
+
     if _supports_thinking_level(model) and thinking_level in {
         "MINIMAL",
         "LOW",
@@ -137,50 +163,136 @@ def call_gemini(
         "HIGH",
         "XHIGH",
     }:
+        level = thinking_level
+        # Only helium/neon/hydrogen support MINIMAL/XHIGH; clamp safely on others
+        if level == "MINIMAL" and "helium" not in model.lower():
+            level = "LOW"
+        elif level == "XHIGH" and not any(
+            k in model.lower() for k in ("helium", "neon", "hydrogen")
+        ):
+            level = "HIGH"
         payload["generationConfig"] = {
-            "thinkingConfig": {"thinkingLevel": thinking_level}
+            "thinkingConfig": {"thinkingLevel": level}
         }
     elif model == "gemini-2.5-flash":
         payload["generationConfig"] = {
             "thinkingConfig": {"thinkingBudget": 512}
         }
+    return payload
 
+
+def _extract_error_message(res: requests.Response) -> str:
+    detail = res.text[:300]
     try:
-        res = requests.post(
-            url,
-            params={"key": api_key},
-            json=payload,
-            timeout=timeout,
-        )
-    except requests.RequestException as exc:
-        raise AIRequestError(f"Failed to contact Gemini API: {exc}") from exc
+        err_json = res.json()
+        msg = err_json.get("error", {}).get("message")
+        if msg:
+            return str(msg)
+    except Exception:
+        pass
+    return detail
 
-    if res.status_code != 200:
-        detail = res.text[:300]
+
+def call_gemini(
+    *,
+    system_instruction: str,
+    user_message: str,
+    history: list[dict[str, str]] | None = None,
+    timeout: int = 120,
+) -> str:
+    api_key, model_chain, thinking_level = _get_gemini_config()
+    contents = build_gemini_contents(history or [], user_message)
+
+    last_error = "No Gemini models available."
+
+    for idx, model in enumerate(model_chain):
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent"
+        )
+        # Keep primary generous, fail over faster on fallbacks
+        req_timeout = timeout if idx == 0 else min(timeout, 45)
+        payload = _build_payload(
+            system_instruction=system_instruction,
+            contents=contents,
+            model=model,
+            thinking_level=thinking_level,
+            include_thinking_config=True,
+        )
+
         try:
-            err_json = res.json()
-            msg = err_json.get("error", {}).get("message")
-            if msg:
-                detail = msg
-        except Exception:
-            pass
+            res = requests.post(
+                url,
+                params={"key": api_key},
+                json=payload,
+                timeout=req_timeout,
+            )
+        except requests.RequestException as exc:
+            last_error = f"{model}: network error ({exc})"
+            print(f"[AI Fallback] {last_error}; trying next model...")
+            continue
+
+        # If a model rejects thinkingConfig with 400, retry that same model cleanly without it
+        if res.status_code == 400 and "generationConfig" in payload:
+            err_msg = _extract_error_message(res)
+            if "thinking" in err_msg.lower():
+                retry_payload = _build_payload(
+                    system_instruction=system_instruction,
+                    contents=contents,
+                    model=model,
+                    thinking_level=thinking_level,
+                    include_thinking_config=False,
+                )
+                try:
+                    res = requests.post(
+                        url,
+                        params={"key": api_key},
+                        json=retry_payload,
+                        timeout=req_timeout,
+                    )
+                except requests.RequestException as exc:
+                    last_error = f"{model}: network error ({exc})"
+                    continue
+
+        if res.status_code == 200:
+            data = res.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                last_error = f"{model}: returned no candidates"
+                continue
+            parts = candidates[0].get("content", {}).get("parts") or []
+            text = "".join(
+                p.get("text", "") for p in parts if not p.get("thought")
+            ).strip()
+            if not text:
+                text = "".join(p.get("text", "") for p in parts).strip()
+            if text:
+                if idx > 0:
+                    print(f"[AI Fallback] Served successfully using '{model}'.")
+                return text
+            last_error = f"{model}: returned empty response"
+            continue
+
+        detail = _extract_error_message(res)
+
+        # Fail fast on auth/key errors so we don't spam bad keys across fallback models
+        if res.status_code in (401, 403) or (
+            res.status_code == 400 and "api key" in detail.lower()
+        ):
+            raise AIRequestError(f"Gemini API error ({res.status_code}): {detail}")
+
+        # Transient spikes (503 high demand, 429 quota, 500/502/504) or 404 model unavailable -> fallback!
+        if res.status_code in _TRANSIENT_HTTP_CODES or res.status_code == 404:
+            last_error = f"Gemini API ({model}, HTTP {res.status_code}): {detail}"
+            print(f"[AI Fallback] {last_error}; switching to next fallback...")
+            continue
+
         raise AIRequestError(f"Gemini API error ({res.status_code}): {detail}")
 
-    data = res.json()
-    candidates = data.get("candidates") or []
-    if not candidates:
-        raise AIRequestError("Gemini returned no candidates.")
-
-    parts = candidates[0].get("content", {}).get("parts") or []
-    # Exclude internal thought parts if present so only final answer is returned
-    text = "".join(
-        p.get("text", "") for p in parts if not p.get("thought")
-    ).strip()
-    if not text:
-        text = "".join(p.get("text", "") for p in parts).strip()
-    if not text:
-        raise AIRequestError("Gemini returned an empty response.")
-    return text
+    raise AIRequestError(
+        f"All configured Gemini models ({', '.join(model_chain)}) are currently busy or unavailable. "
+        f"Last error: {last_error}"
+    )
 
 
 def generate_problem_summary(name: str, contest_id: int, index: str) -> str:
