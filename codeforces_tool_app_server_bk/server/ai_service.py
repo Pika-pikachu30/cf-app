@@ -12,6 +12,7 @@ _PLACEHOLDER_KEYS = {
     "",
     "YOUR_GEMINI_API_KEY_HERE",
     "your_gemini_api_key_here",
+    "put-my-api-key-here",
 }
 
 
@@ -23,15 +24,34 @@ class AIRequestError(Exception):
     """Raised when the upstream Gemini API call fails."""
 
 
-def _get_gemini_config() -> tuple[str, str]:
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+def _get_gemini_config() -> tuple[str, str, str]:
+    # Reload .env on live server requests so edits take effect without restarting uvicorn
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        env_path = os.path.join(os.path.dirname(__file__), ".env")
+        if os.path.exists(env_path):
+            load_dotenv(env_path, override=True)
+
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip().strip('"').strip("'")
     if api_key in _PLACEHOLDER_KEYS:
         raise AIConfigError(
             "AI features are not configured on the server. "
-            "Set GEMINI_API_KEY in the backend .env file and restart the server."
+            "Set a valid GEMINI_API_KEY in server/.env."
         )
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-    return api_key, model
+    model = (
+        os.environ.get("GEMINI_MODEL", "gemini-helium")
+        .strip()
+        .strip('"')
+        .strip("'")
+        or "gemini-helium"
+    )
+    thinking_level = (
+        os.environ.get("GEMINI_THINKING_LEVEL", "MEDIUM")
+        .strip()
+        .strip('"')
+        .strip("'")
+        .upper()
+    )
+    return api_key, model, thinking_level
 
 
 def build_gemini_contents(
@@ -80,14 +100,27 @@ def build_gemini_contents(
     ]
 
 
+def _supports_thinking_level(model: str) -> bool:
+    m = model.lower()
+    return (
+        m.startswith("gemini-3")
+        or m.startswith("gemini-4")
+        or "helium" in m
+        or "neon" in m
+        or "carbon" in m
+        or "hydrogen" in m
+        or "argon" in m
+    )
+
+
 def call_gemini(
     *,
     system_instruction: str,
     user_message: str,
     history: list[dict[str, str]] | None = None,
-    timeout: int = 30,
+    timeout: int = 120,
 ) -> str:
-    api_key, model = _get_gemini_config()
+    api_key, model, thinking_level = _get_gemini_config()
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{model}:generateContent"
@@ -97,6 +130,20 @@ def call_gemini(
         "system_instruction": {"parts": [{"text": system_instruction}]},
         "contents": contents,
     }
+    if _supports_thinking_level(model) and thinking_level in {
+        "MINIMAL",
+        "LOW",
+        "MEDIUM",
+        "HIGH",
+        "XHIGH",
+    }:
+        payload["generationConfig"] = {
+            "thinkingConfig": {"thinkingLevel": thinking_level}
+        }
+    elif model == "gemini-2.5-flash":
+        payload["generationConfig"] = {
+            "thinkingConfig": {"thinkingBudget": 512}
+        }
 
     try:
         res = requests.post(
@@ -110,7 +157,14 @@ def call_gemini(
 
     if res.status_code != 200:
         detail = res.text[:300]
-        raise AIRequestError(f"Gemini API returned HTTP {res.status_code}: {detail}")
+        try:
+            err_json = res.json()
+            msg = err_json.get("error", {}).get("message")
+            if msg:
+                detail = msg
+        except Exception:
+            pass
+        raise AIRequestError(f"Gemini API error ({res.status_code}): {detail}")
 
     data = res.json()
     candidates = data.get("candidates") or []
@@ -118,7 +172,12 @@ def call_gemini(
         raise AIRequestError("Gemini returned no candidates.")
 
     parts = candidates[0].get("content", {}).get("parts") or []
-    text = "".join(p.get("text", "") for p in parts).strip()
+    # Exclude internal thought parts if present so only final answer is returned
+    text = "".join(
+        p.get("text", "") for p in parts if not p.get("thought")
+    ).strip()
+    if not text:
+        text = "".join(p.get("text", "") for p in parts).strip()
     if not text:
         raise AIRequestError("Gemini returned an empty response.")
     return text

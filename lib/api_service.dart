@@ -277,7 +277,7 @@ class ApiService {
               "index": index,
             }),
           )
-          .timeout(const Duration(seconds: 30));
+          .timeout(const Duration(seconds: 125));
 
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
@@ -307,7 +307,7 @@ class ApiService {
               "currentRating": currentRating,
             }),
           )
-          .timeout(const Duration(seconds: 35));
+          .timeout(const Duration(seconds: 125));
 
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
@@ -369,7 +369,7 @@ class ApiService {
               "tutorialContext": tutorialContext,
             }),
           )
-          .timeout(const Duration(seconds: 35));
+          .timeout(const Duration(seconds: 125));
 
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
@@ -403,7 +403,7 @@ class ApiService {
               "analysis": analysis,
             }),
           )
-          .timeout(const Duration(seconds: 35));
+          .timeout(const Duration(seconds: 125));
 
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
@@ -464,7 +464,7 @@ class ApiService {
               "lifetimeStats": cached["lifetimeStats"],
             }),
           )
-          .timeout(const Duration(seconds: 35));
+          .timeout(const Duration(seconds: 125));
 
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
