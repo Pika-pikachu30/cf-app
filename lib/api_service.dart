@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'services/cf_repository.dart';
+import 'services/sse_stream.dart';
 
 class CPStatsAggregator {
   static const String baseUrl = "https://codeforces.com/api";
@@ -263,6 +264,112 @@ class ApiService {
   // ===========================================================================
   // SERVER-SIDE AI ENDPOINTS (No client-side API keys)
   // ===========================================================================
+
+  static Stream<String> streamProblemSummary(
+      String name, int contestId, String index) async* {
+    final headers = await _authHeaders();
+    yield* streamSsePost(
+      url: "$baseUrl/ai/problem-summary/stream",
+      headers: headers,
+      body: jsonEncode({
+        "name": name,
+        "contestId": contestId,
+        "index": index,
+      }),
+    );
+  }
+
+  static Stream<String> streamAiHint({
+    required String problemName,
+    required int contestId,
+    required String index,
+    required List<dynamic> tags,
+    required int rating,
+    required String userQuery,
+    required List<Map<String, String>> previousChatHistory,
+    String? tutorialContext,
+  }) async* {
+    final headers = await _authHeaders();
+    yield* streamSsePost(
+      url: "$baseUrl/ai/hint/stream",
+      headers: headers,
+      body: jsonEncode({
+        "problemName": problemName,
+        "contestId": contestId,
+        "index": index,
+        "tags": tags,
+        "rating": rating,
+        "userQuery": userQuery,
+        "history": previousChatHistory,
+        "tutorialContext": tutorialContext,
+      }),
+    );
+  }
+
+  static Stream<String> streamAiContestStrategy(
+    String handle,
+    int contestID, {
+    Map<String, dynamic>? precomputedAnalysis,
+  }) async* {
+    final analysis =
+        precomputedAnalysis ?? await generateContestAnalysis(handle, contestID);
+    final headers = await _authHeaders();
+    yield* streamSsePost(
+      url: "$baseUrl/ai/contest-strategy/stream",
+      headers: headers,
+      body: jsonEncode({
+        "handle": handle,
+        "contestId": contestID,
+        "analysis": analysis,
+      }),
+    );
+  }
+
+  static Stream<String> streamChatWithAiMentor({
+    required String handle,
+    required String userMessage,
+    List<Map<String, String>> previousChats = const [],
+  }) async* {
+    Map<String, dynamic>? cached = _mentorProfileCache[handle];
+    if (cached == null) {
+      final results = await Future.wait([
+        CodeforcesService.getRecentContests(handle),
+        CPStatsAggregator.fetchAllSubmissions(handle),
+      ]);
+      final recentContests = results[0] as List<Map<String, dynamic>>;
+      final allSubmissions = results[1];
+      final recentSubs = allSubmissions.take(20).map((s) {
+        final problem = s['problem'] as Map? ?? {};
+        return {
+          "name": problem['name'] ?? 'Unknown',
+          "rating": problem['rating'] ?? 'Unrated',
+          "verdict": s['verdict'] ?? 'UNKNOWN',
+        };
+      }).toList();
+      final lifetimeStats = analyzeLifetimePerformance(allSubmissions);
+
+      cached = {
+        "recentContests": recentContests,
+        "recentSubmissions": recentSubs,
+        "lifetimeStats": lifetimeStats,
+      };
+      _mentorProfileCache[handle] = cached;
+    }
+
+    final headers = await _authHeaders();
+    yield* streamSsePost(
+      url: "$baseUrl/ai/mentor/stream",
+      headers: headers,
+      body: jsonEncode({
+        "handle": handle,
+        "userMessage": userMessage,
+        "history": previousChats,
+        "recentContests": cached["recentContests"],
+        "recentSubmissions": cached["recentSubmissions"],
+        "lifetimeStats": cached["lifetimeStats"],
+      }),
+    );
+  }
 
   static Future<String> getProblemSummary(
       String name, int contestId, String index) async {

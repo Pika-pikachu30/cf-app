@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'api_service.dart';
+import 'services/smooth_text_streamer.dart';
 import 'theme/app_theme.dart';
 
 class AiMentorPage extends StatefulWidget {
@@ -16,6 +17,8 @@ class _AiMentorPageState extends State<AiMentorPage> {
   final ScrollController _scrollController = ScrollController();
   final List<Map<String, String>> messages = [];
   bool loading = false;
+  SmoothTextStreamer? _activeStreamer;
+  int? _streamingIndex;
 
   static const _starterPrompts = [
     "Review my last 4 rounds",
@@ -25,18 +28,30 @@ class _AiMentorPageState extends State<AiMentorPage> {
 
   @override
   void dispose() {
+    _activeStreamer?.dispose();
     _controller.dispose();
     _scrollController.dispose();
     super.dispose();
   }
 
-  Future<void> _sendMessage([String? preset]) async {
+  void _clearChat() {
+    _activeStreamer?.dispose();
+    _activeStreamer = null;
+    setState(() {
+      messages.clear();
+      loading = false;
+      _streamingIndex = null;
+    });
+  }
+
+  void _sendMessage([String? preset]) {
     if (loading) return;
     final text = (preset ?? _controller.text).trim();
     if (text.isEmpty) return;
 
     // Capture history BEFORE appending the new turn, preserving user/model roles
     final history = messages
+        .where((m) => (m['text'] ?? '').trim().isNotEmpty)
         .map((m) => {
               "role": m['role'] == 'user' ? 'user' : 'model',
               "text": m['text'] ?? '',
@@ -46,31 +61,74 @@ class _AiMentorPageState extends State<AiMentorPage> {
     setState(() {
       messages.add({"role": "user", "text": text});
       loading = true;
+      _streamingIndex = null;
       if (preset == null) _controller.clear();
     });
 
     _scrollToBottom();
 
-    final reply = await ApiService.chatWithAiMentor(
-      handle: widget.handle,
-      userMessage: text,
-      previousChats: history,
-    );
-
-    if (!mounted) return;
-    setState(() {
-      messages.add({"role": "ai", "text": reply});
-      loading = false;
-    });
-    _scrollToBottom();
+    _activeStreamer?.dispose();
+    _activeStreamer = SmoothTextStreamer(
+      onUpdate: (visible) {
+        if (!mounted) return;
+        setState(() {
+          if (_streamingIndex == null) {
+            messages.add({"role": "ai", "text": visible});
+            _streamingIndex = messages.length - 1;
+          } else {
+            messages[_streamingIndex!]['text'] = visible;
+          }
+        });
+        _scrollToBottom(instant: true);
+      },
+      onDone: (fullText) {
+        if (!mounted) return;
+        setState(() {
+          final finalReply =
+              fullText.isNotEmpty ? fullText : "Let's improve step by step.";
+          if (_streamingIndex == null) {
+            messages.add({"role": "ai", "text": finalReply});
+          } else {
+            messages[_streamingIndex!]['text'] = finalReply;
+          }
+          _streamingIndex = null;
+          loading = false;
+        });
+        _scrollToBottom();
+      },
+      onError: (err) {
+        if (!mounted) return;
+        setState(() {
+          if (_streamingIndex == null) {
+            messages.add({"role": "ai", "text": err});
+          }
+          _streamingIndex = null;
+          loading = false;
+        });
+        _scrollToBottom();
+      },
+    )..start(
+        ApiService.streamChatWithAiMentor(
+          handle: widget.handle,
+          userMessage: text,
+          previousChats: history,
+        ),
+      );
   }
 
-  void _scrollToBottom() {
+  void _scrollToBottom({bool instant = false}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollController.hasClients) {
+      if (!_scrollController.hasClients) return;
+      final maxExtent = _scrollController.position.maxScrollExtent;
+      if (instant) {
+        final dist = maxExtent - _scrollController.offset;
+        if (dist < 140) {
+          _scrollController.jumpTo(maxExtent);
+        }
+      } else {
         _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 260),
+          maxExtent,
+          duration: const Duration(milliseconds: 240),
           curve: Curves.easeOut,
         );
       }
@@ -87,9 +145,7 @@ class _AiMentorPageState extends State<AiMentorPage> {
             IconButton(
               tooltip: "New chat",
               icon: const Icon(Icons.delete_sweep_outlined, size: 22),
-              onPressed: loading
-                  ? null
-                  : () => setState(() => messages.clear()),
+              onPressed: _clearChat,
             ),
           const SizedBox(width: 4),
         ],
@@ -102,13 +158,15 @@ class _AiMentorPageState extends State<AiMentorPage> {
                 : ListView.builder(
                     controller: _scrollController,
                     padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-                    itemCount: messages.length + (loading ? 1 : 0),
+                    itemCount:
+                        messages.length + (loading && _streamingIndex == null ? 1 : 0),
                     itemBuilder: (_, i) {
                       if (i == messages.length) {
                         return _buildTypingBubble();
                       }
                       final msg = messages[i];
                       final isUser = msg['role'] == 'user';
+                      final isStreamingThis = _streamingIndex == i;
                       return Align(
                         alignment: isUser
                             ? Alignment.centerRight
@@ -145,8 +203,10 @@ class _AiMentorPageState extends State<AiMentorPage> {
                                   ),
                                 )
                               : MarkdownBody(
-                                  data: msg['text']!,
-                                  selectable: true,
+                                  data: isStreamingThis
+                                      ? "${msg['text']!} ▍"
+                                      : msg['text']!,
+                                  selectable: !isStreamingThis,
                                   styleSheet: MarkdownStyleSheet(
                                     p: const TextStyle(
                                       color: AppTheme.textPrimary,

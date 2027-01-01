@@ -1,4 +1,6 @@
+import json
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 import ai_service
@@ -134,6 +136,90 @@ def _handle_ai_call(fn):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"AI service error: {exc}",
         ) from exc
+
+
+def _sse_stream_response(chunk_gen_factory):
+    def _event_iter():
+        try:
+            for chunk in chunk_gen_factory():
+                yield f"data: {json.dumps({'chunk': chunk})}\n\n"
+            yield f"data: {json.dumps({'done': True})}\n\n"
+        except ai_service.AIConfigError as exc:
+            yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+        except ai_service.AIRequestError as exc:
+            yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'error': f'AI service error: {exc}'})}\n\n"
+
+    return StreamingResponse(
+        _event_iter(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/ai/problem-summary/stream")
+def ai_problem_summary_stream(
+    req: ProblemSummaryRequest,
+    current_user: User = Depends(get_current_user),
+):
+    return _sse_stream_response(
+        lambda: ai_service.stream_problem_summary(
+            req.name, req.contestId, req.index
+        )
+    )
+
+
+@router.post("/ai/hint/stream")
+def ai_hint_stream(
+    req: AiHintRequest,
+    current_user: User = Depends(get_current_user),
+):
+    return _sse_stream_response(
+        lambda: ai_service.stream_hint(
+            problem_name=req.problemName,
+            contest_id=req.contestId,
+            index=req.index,
+            tags=req.tags,
+            rating=req.rating,
+            user_query=req.userQuery,
+            history=[t.model_dump() for t in req.history],
+            tutorial_context=req.tutorialContext,
+        )
+    )
+
+
+@router.post("/ai/contest-strategy/stream")
+def ai_contest_strategy_stream(
+    req: AiContestStrategyRequest,
+    current_user: User = Depends(get_current_user),
+):
+    return _sse_stream_response(
+        lambda: ai_service.stream_contest_strategy(
+            req.handle, req.contestId, req.analysis
+        )
+    )
+
+
+@router.post("/ai/mentor/stream")
+def ai_mentor_stream(
+    req: AiMentorRequest,
+    current_user: User = Depends(get_current_user),
+):
+    return _sse_stream_response(
+        lambda: ai_service.stream_mentor_reply(
+            handle=req.handle,
+            user_message=req.userMessage,
+            history=[t.model_dump() for t in req.history],
+            recent_contests=req.recentContests,
+            recent_submissions=req.recentSubmissions,
+            lifetime_stats=req.lifetimeStats,
+        )
+    )
 
 
 @router.post("/ai/problem-summary")

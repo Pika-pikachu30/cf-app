@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:codeforces_tool_app/api_service.dart';
@@ -6,6 +7,7 @@ import 'package:codeforces_tool_app/login_page.dart';
 import 'package:codeforces_tool_app/problem_details_page.dart';
 import 'package:codeforces_tool_app/register_page.dart';
 import 'package:codeforces_tool_app/services/cf_repository.dart';
+import 'package:codeforces_tool_app/services/smooth_text_streamer.dart';
 
 void main() {
   test('analyzeLifetimePerformance handles empty list without NaN', () {
@@ -261,5 +263,28 @@ void main() {
     expect(find.text('Read Statement on Codeforces'), findsOneWidget);
     expect(find.text('Find Editorial'), findsOneWidget);
     expect(find.text('Ask AI for Hints'), findsOneWidget);
+  });
+
+  test('SmoothTextStreamer reveals streamed chunks incrementally and completes',
+      () async {
+    final updates = <String>[];
+    final completer = Completer<String>();
+    final controller = StreamController<String>();
+
+    final streamer = SmoothTextStreamer(
+      onUpdate: updates.add,
+      onDone: completer.complete,
+    )..start(controller.stream);
+
+    controller.add('Hello ');
+    controller.add('CP Mentor!');
+    await controller.close();
+
+    final finalText = await completer.future.timeout(const Duration(seconds: 3));
+    streamer.dispose();
+
+    expect(finalText, 'Hello CP Mentor!');
+    expect(updates.length, greaterThan(3));
+    expect(updates.last, 'Hello CP Mentor!');
   });
 }

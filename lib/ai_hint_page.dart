@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'api_service.dart';
+import 'services/smooth_text_streamer.dart';
 import 'theme/app_theme.dart';
 
 class AiHintPage extends StatefulWidget {
@@ -17,6 +18,8 @@ class _AiHintPageState extends State<AiHintPage> {
   bool _isTyping = false;
   final ScrollController _scrollController = ScrollController();
   String? _cachedTutorial;
+  SmoothTextStreamer? _activeStreamer;
+  int? _streamingIndex;
 
   static const _hintChips = [
     "First hint",
@@ -35,9 +38,29 @@ class _AiHintPageState extends State<AiHintPage> {
 
   @override
   void dispose() {
+    _activeStreamer?.dispose();
     _controller.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _scrollToBottom({bool instant = false}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_scrollController.hasClients) return;
+      final maxExtent = _scrollController.position.maxScrollExtent;
+      if (instant) {
+        final dist = maxExtent - _scrollController.offset;
+        if (dist < 140) {
+          _scrollController.jumpTo(maxExtent);
+        }
+      } else {
+        _scrollController.animateTo(
+          maxExtent,
+          duration: const Duration(milliseconds: 240),
+          curve: Curves.easeOut,
+        );
+      }
+    });
   }
 
   void _addMessage(String role, String text) {
@@ -45,16 +68,7 @@ class _AiHintPageState extends State<AiHintPage> {
     setState(() {
       _messages.add({'role': role, 'text': text});
     });
-
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollController.hasClients) {
-        _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 260),
-          curve: Curves.easeOut,
-        );
-      }
-    });
+    _scrollToBottom();
   }
 
   Future<void> _sendMessage([String? preset]) async {
@@ -63,6 +77,7 @@ class _AiHintPageState extends State<AiHintPage> {
     if (text.isEmpty) return;
 
     final List<Map<String, String>> history = _messages
+        .where((m) => (m['text'] ?? '').trim().isNotEmpty)
         .map((m) => {
               'role': m['role'] == 'user' ? 'user' : 'model',
               'text': m['text'] ?? '',
@@ -71,32 +86,77 @@ class _AiHintPageState extends State<AiHintPage> {
 
     if (preset == null) _controller.clear();
     _addMessage("user", text);
-    setState(() => _isTyping = true);
+    setState(() {
+      _isTyping = true;
+      _streamingIndex = null;
+    });
 
     try {
       _cachedTutorial ??= await ApiService.getScrapedTutorial(
         widget.problem['contestId'],
         widget.problem['index'],
       );
+      if (!mounted) return;
 
-      final response = await ApiService.getRealAiHint(
-        problemName: widget.problem['name'],
-        contestId: widget.problem['contestId'],
-        index: widget.problem['index'],
-        tags: widget.problem['tags'] ?? [],
-        rating: (widget.problem['rating'] as num?)?.toInt() ?? 800,
-        userQuery: text,
-        previousChatHistory: history,
-        tutorialContext: _cachedTutorial,
-      );
-
-      if (mounted) {
-        setState(() => _isTyping = false);
-        _addMessage("ai", response);
-      }
+      _activeStreamer?.dispose();
+      _activeStreamer = SmoothTextStreamer(
+        onUpdate: (visible) {
+          if (!mounted) return;
+          setState(() {
+            if (_streamingIndex == null) {
+              _messages.add({'role': 'ai', 'text': visible});
+              _streamingIndex = _messages.length - 1;
+            } else {
+              _messages[_streamingIndex!]['text'] = visible;
+            }
+          });
+          _scrollToBottom(instant: true);
+        },
+        onDone: (fullText) {
+          if (!mounted) return;
+          setState(() {
+            final reply = fullText.isNotEmpty
+                ? fullText
+                : "Try breaking the problem into smaller sub-tasks.";
+            if (_streamingIndex == null) {
+              _messages.add({'role': 'ai', 'text': reply});
+            } else {
+              _messages[_streamingIndex!]['text'] = reply;
+            }
+            _streamingIndex = null;
+            _isTyping = false;
+          });
+          _scrollToBottom();
+        },
+        onError: (err) {
+          if (!mounted) return;
+          setState(() {
+            if (_streamingIndex == null) {
+              _messages.add({'role': 'ai', 'text': err});
+            }
+            _streamingIndex = null;
+            _isTyping = false;
+          });
+          _scrollToBottom();
+        },
+      )..start(
+          ApiService.streamAiHint(
+            problemName: widget.problem['name'],
+            contestId: widget.problem['contestId'],
+            index: widget.problem['index'],
+            tags: widget.problem['tags'] ?? [],
+            rating: (widget.problem['rating'] as num?)?.toInt() ?? 800,
+            userQuery: text,
+            previousChatHistory: history,
+            tutorialContext: _cachedTutorial,
+          ),
+        );
     } catch (_) {
       if (mounted) {
-        setState(() => _isTyping = false);
+        setState(() {
+          _isTyping = false;
+          _streamingIndex = null;
+        });
         _addMessage("ai",
             "I'm having trouble reaching the backend right now. Please try again.");
       }
@@ -132,6 +192,7 @@ class _AiHintPageState extends State<AiHintPage> {
               itemBuilder: (context, index) {
                 final msg = _messages[index];
                 final isUser = msg['role'] == 'user';
+                final isStreamingThis = _streamingIndex == index;
                 return Align(
                   alignment:
                       isUser ? Alignment.centerRight : Alignment.centerLeft,
@@ -161,8 +222,10 @@ class _AiHintPageState extends State<AiHintPage> {
                                 fontSize: 15.5,
                                 height: 1.45))
                         : MarkdownBody(
-                            data: msg['text']!,
-                            selectable: true,
+                            data: isStreamingThis
+                                ? "${msg['text']!} ▍"
+                                : msg['text']!,
+                            selectable: !isStreamingThis,
                             styleSheet: MarkdownStyleSheet(
                               p: const TextStyle(
                                   color: AppTheme.textPrimary,
@@ -210,14 +273,26 @@ class _AiHintPageState extends State<AiHintPage> {
                     .toList(),
               ),
             ),
-          if (_isTyping)
+          if (_isTyping && _streamingIndex == null)
             const Padding(
               padding: EdgeInsets.only(left: 18, bottom: 8),
               child: Align(
                 alignment: Alignment.centerLeft,
-                child: Text("Coach is thinking...",
-                    style:
-                        TextStyle(color: AppTheme.textSecondary, fontSize: 14)),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                          strokeWidth: 2, color: AppTheme.accent),
+                    ),
+                    SizedBox(width: 10),
+                    Text("Coach is thinking...",
+                        style: TextStyle(
+                            color: AppTheme.textSecondary, fontSize: 14)),
+                  ],
+                ),
               ),
             ),
           Container(

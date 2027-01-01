@@ -3,6 +3,7 @@ import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'ai_hint_page.dart';
 import 'api_service.dart';
+import 'services/smooth_text_streamer.dart';
 import 'theme/app_theme.dart';
 
 class ProblemDetailsPage extends StatefulWidget {
@@ -14,16 +15,64 @@ class ProblemDetailsPage extends StatefulWidget {
 }
 
 class _ProblemDetailsPageState extends State<ProblemDetailsPage> {
-  late Future<String> _summaryFuture;
+  String _summaryText = '';
+  bool _loadingSummary = true;
+  bool _streamingSummary = false;
+  SmoothTextStreamer? _summaryStreamer;
 
   @override
   void initState() {
     super.initState();
-    _summaryFuture = ApiService.getProblemSummary(
-      widget.problem['name'] ?? 'Unknown Problem',
-      (widget.problem['contestId'] as num?)?.toInt() ?? 0,
-      widget.problem['index']?.toString() ?? '',
-    );
+    _startSummaryStream();
+  }
+
+  @override
+  void dispose() {
+    _summaryStreamer?.dispose();
+    super.dispose();
+  }
+
+  void _startSummaryStream() {
+    _summaryStreamer?.dispose();
+    _summaryText = '';
+    _loadingSummary = true;
+    _streamingSummary = true;
+
+    _summaryStreamer = SmoothTextStreamer(
+      onUpdate: (visible) {
+        if (!mounted) return;
+        setState(() {
+          _summaryText = visible;
+          _loadingSummary = false;
+        });
+      },
+      onDone: (fullText) {
+        if (!mounted) return;
+        setState(() {
+          _summaryText =
+              fullText.isNotEmpty ? fullText : "Summary unavailable.";
+          _loadingSummary = false;
+          _streamingSummary = false;
+        });
+      },
+      onError: (_) {
+        if (!mounted) return;
+        setState(() {
+          if (_summaryText.isEmpty) {
+            _summaryText =
+                "Summary unavailable. Read the official statement on Codeforces below.";
+          }
+          _loadingSummary = false;
+          _streamingSummary = false;
+        });
+      },
+    )..start(
+        ApiService.streamProblemSummary(
+          widget.problem['name'] ?? 'Unknown Problem',
+          (widget.problem['contestId'] as num?)?.toInt() ?? 0,
+          widget.problem['index']?.toString() ?? '',
+        ),
+      );
   }
 
   Future<void> _launchProblemStatement() async {
@@ -134,40 +183,48 @@ class _ProblemDetailsPageState extends State<ProblemDetailsPage> {
                     ),
                   ),
                   const SizedBox(height: 20),
-                  const SectionHeader(title: "Overview"),
+                  SectionHeader(
+                    title: "Overview",
+                    trailing: _streamingSummary && _summaryText.isNotEmpty
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 1.8,
+                              color: AppTheme.accentSoft,
+                            ),
+                          )
+                        : null,
+                  ),
                   const SizedBox(height: 10),
                   AppCard(
-                    child: FutureBuilder<String>(
-                      future: _summaryFuture,
-                      builder: (context, snapshot) {
-                        if (snapshot.connectionState ==
-                            ConnectionState.waiting) {
-                          return const Padding(
+                    child: _loadingSummary && _summaryText.isEmpty
+                        ? const Padding(
                             padding: EdgeInsets.symmetric(vertical: 16),
                             child: Center(
                               child: CircularProgressIndicator(
                                   color: AppTheme.accent),
                             ),
-                          );
-                        }
-                        return MarkdownBody(
-                          data: snapshot.data ?? "Summary unavailable.",
-                          styleSheet: MarkdownStyleSheet(
-                            p: const TextStyle(
-                              color: AppTheme.textSecondary,
-                              fontSize: 15.5,
-                              height: 1.6,
+                          )
+                        : MarkdownBody(
+                            data: _streamingSummary
+                                ? "$_summaryText ▍"
+                                : _summaryText,
+                            selectable: !_streamingSummary,
+                            styleSheet: MarkdownStyleSheet(
+                              p: const TextStyle(
+                                color: AppTheme.textSecondary,
+                                fontSize: 15.5,
+                                height: 1.6,
+                              ),
+                              strong: const TextStyle(
+                                color: AppTheme.textPrimary,
+                                fontWeight: FontWeight.w700,
+                              ),
+                              listBullet: const TextStyle(
+                                  color: AppTheme.accentSoft, fontSize: 15.5),
                             ),
-                            strong: const TextStyle(
-                              color: AppTheme.textPrimary,
-                              fontWeight: FontWeight.w700,
-                            ),
-                            listBullet: const TextStyle(
-                                color: AppTheme.accentSoft, fontSize: 15.5),
                           ),
-                        );
-                      },
-                    ),
                   ),
                   if (tags.isNotEmpty) ...[
                     const SizedBox(height: 20),

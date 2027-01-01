@@ -4,6 +4,7 @@ import 'package:flutter_markdown/flutter_markdown.dart';
 import 'api_service.dart';
 import 'problem_details_page.dart';
 import 'services/cf_repository.dart';
+import 'services/smooth_text_streamer.dart';
 import 'theme/app_theme.dart';
 
 class ContestAnalysisPage extends StatefulWidget {
@@ -25,14 +26,66 @@ class ContestAnalysisPage extends StatefulWidget {
 class _ContestAnalysisPageState extends State<ContestAnalysisPage> {
   bool loading = true;
   bool loadingAi = true;
+  bool streamingAi = false;
   ContestDebrief? debrief;
-  String? aiStrategy;
+  String aiStrategy = '';
   String? error;
+  SmoothTextStreamer? _strategyStreamer;
 
   @override
   void initState() {
     super.initState();
     _loadDebrief();
+  }
+
+  @override
+  void dispose() {
+    _strategyStreamer?.dispose();
+    super.dispose();
+  }
+
+  void _startAiStrategyStream(ContestDebrief built) {
+    _strategyStreamer?.dispose();
+    setState(() {
+      loadingAi = true;
+      streamingAi = true;
+      aiStrategy = '';
+    });
+
+    _strategyStreamer = SmoothTextStreamer(
+      onUpdate: (visible) {
+        if (!mounted) return;
+        setState(() {
+          aiStrategy = visible;
+          loadingAi = false;
+        });
+      },
+      onDone: (fullText) {
+        if (!mounted) return;
+        setState(() {
+          aiStrategy =
+              fullText.isNotEmpty ? fullText : "No strategy generated.";
+          loadingAi = false;
+          streamingAi = false;
+        });
+      },
+      onError: (err) {
+        if (!mounted) return;
+        setState(() {
+          if (aiStrategy.isEmpty) {
+            aiStrategy = err;
+          }
+          loadingAi = false;
+          streamingAi = false;
+        });
+      },
+    )..start(
+        ApiService.streamAiContestStrategy(
+          widget.handle,
+          widget.contestId,
+          precomputedAnalysis: built.aiAnalysisPayload,
+        ),
+      );
   }
 
   Future<void> _loadDebrief() async {
@@ -61,24 +114,15 @@ class _ContestAnalysisPageState extends State<ContestAnalysisPage> {
         loading = false;
       });
 
-      // Load AI tactical strategy asynchronously without blocking stats
-      final strategy = await ApiService.generateAiContestStrategy(
-        widget.handle,
-        widget.contestId,
-        precomputedAnalysis: built.aiAnalysisPayload,
-      );
-
-      if (!mounted) return;
-      setState(() {
-        aiStrategy = strategy;
-        loadingAi = false;
-      });
+      // Stream AI tactical strategy smoothly without blocking contest stats
+      _startAiStrategyStream(built);
     } catch (e) {
       if (!mounted) return;
       setState(() {
         error = "Could not load contest debrief.";
         loading = false;
         loadingAi = false;
+        streamingAi = false;
       });
     }
   }
@@ -799,23 +843,42 @@ class _ContestAnalysisPageState extends State<ContestAnalysisPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Row(
+          Row(
             children: [
-              Icon(Icons.auto_awesome_rounded,
+              const Icon(Icons.auto_awesome_rounded,
                   size: 18, color: AppTheme.accentSoft),
-              SizedBox(width: 8),
-              Text(
-                "AI Strategy",
-                style: TextStyle(
-                  color: AppTheme.textPrimary,
-                  fontSize: 18,
-                  fontWeight: FontWeight.w800,
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  "AI Strategy",
+                  style: TextStyle(
+                    color: AppTheme.textPrimary,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                  ),
                 ),
               ),
+              if (streamingAi && aiStrategy.isNotEmpty)
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                      strokeWidth: 1.8, color: AppTheme.accentSoft),
+                )
+              else if (!streamingAi && debrief != null)
+                IconButton(
+                  tooltip: "Regenerate strategy",
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  icon: const Icon(Icons.refresh_rounded,
+                      size: 19, color: AppTheme.textSecondary),
+                  onPressed: () => _startAiStrategyStream(debrief!),
+                ),
             ],
           ),
           const SizedBox(height: 14),
-          if (loadingAi)
+          if (loadingAi && aiStrategy.isEmpty)
             const Row(
               children: [
                 SizedBox(
@@ -826,14 +889,15 @@ class _ContestAnalysisPageState extends State<ContestAnalysisPage> {
                 ),
                 SizedBox(width: 12),
                 Text(
-                  "Analyzing your contest log with AI...",
+                  "Analyzing your contest log...",
                   style: TextStyle(color: AppTheme.textSecondary, fontSize: 14.5),
                 ),
               ],
             )
           else
             MarkdownBody(
-              data: aiStrategy ?? "AI strategy unavailable.",
+              data: streamingAi ? "$aiStrategy ▍" : aiStrategy,
+              selectable: !streamingAi,
               styleSheet: MarkdownStyleSheet(
                 p: const TextStyle(
                     color: AppTheme.textSecondary, fontSize: 15, height: 1.6),

@@ -267,6 +267,8 @@ def test_predict_contest_rating_endpoint_with_mocked_standings():
 
 
 def test_gemini_503_triggers_automatic_model_fallback():
+    ai_service.reset_model_cooldowns()
+
     class FakeResp:
         def __init__(self, status_code, body):
             self.status_code = status_code
@@ -279,7 +281,7 @@ def test_gemini_503_triggers_automatic_model_fallback():
     called_urls = []
 
     def fake_post(url, params=None, json=None, timeout=None):
-        called_urls.append(url)
+        called_urls.append((url, timeout))
         if "gemini-helium" in url:
             return FakeResp(
                 503,
@@ -307,15 +309,28 @@ def test_gemini_503_triggers_automatic_model_fallback():
         os.environ["GEMINI_API_KEY"] = "test-live-key"
         os.environ["GEMINI_MODEL"] = "gemini-helium"
         with patch("ai_service.requests.post", side_effect=fake_post):
-            reply = ai_service.call_gemini(
+            # Call 1: tries helium (12s fast timeout), gets 503 -> cools down helium -> falls back to hydrogen
+            reply1 = ai_service.call_gemini(
                 system_instruction="Coach",
                 user_message="How am I doing?",
             )
-        assert reply == "Fallback answer worked!"
-        assert len(called_urls) == 2
-        assert "gemini-helium" in called_urls[0]
-        assert "gemini-4-hydrogen" in called_urls[1]
+            assert reply1 == "Fallback answer worked!"
+            assert len(called_urls) == 2
+            assert "gemini-helium" in called_urls[0][0]
+            assert called_urls[0][1] == (5.0, 12.0)
+            assert "gemini-4-hydrogen" in called_urls[1][0]
+
+            # Call 2 (within 60s cooldown): skips helium completely and hits hydrogen directly!
+            called_urls.clear()
+            reply2 = ai_service.call_gemini(
+                system_instruction="Coach",
+                user_message="Next question?",
+            )
+            assert reply2 == "Fallback answer worked!"
+            assert len(called_urls) == 1
+            assert "gemini-4-hydrogen" in called_urls[0][0]
     finally:
+        ai_service.reset_model_cooldowns()
         if old_key is None:
             os.environ.pop("GEMINI_API_KEY", None)
         else:
@@ -324,5 +339,99 @@ def test_gemini_503_triggers_automatic_model_fallback():
             os.environ.pop("GEMINI_MODEL", None)
         else:
             os.environ["GEMINI_MODEL"] = old_model
+
+
+def test_ai_contest_strategy_sse_stream_endpoint():
+    login = client.post("/login", json={"email": "alice@example.com", "password": "password123"})
+    headers = {"Authorization": f"Bearer {login.json()['token']}"}
+
+    def fake_stream(*args, **kwargs):
+        yield "- Start fast on A and B\n"
+        yield "- Practice greedy edge cases"
+
+    with patch("ai_service.stream_contest_strategy", side_effect=fake_stream):
+        res = client.post(
+            "/ai/contest-strategy/stream",
+            json={
+                "handle": "tourist",
+                "contestId": 1950,
+                "analysis": {"contest_info": {"rank": 10}},
+            },
+            headers=headers,
+        )
+        assert res.status_code == 200
+        assert "text/event-stream" in res.headers["content-type"]
+        body = res.text
+        assert '"chunk": "- Start fast on A and B\\n"' in body
+        assert '"chunk": "- Practice greedy edge cases"' in body
+        assert '"done": true' in body
+
+
+def test_stream_gemini_failover_and_cooldown_on_503():
+    ai_service.reset_model_cooldowns()
+
+    class FakeStreamResp:
+        def __init__(self, status_code, lines=None, body=None):
+            self.status_code = status_code
+            self._lines = lines or []
+            self._body = body or {}
+            self.text = str(self._body)
+
+        def json(self):
+            return self._body
+
+        def iter_lines(self, decode_unicode=True):
+            for line in self._lines:
+                yield line
+
+        def close(self):
+            pass
+
+    called_models = []
+
+    def fake_post(url, params=None, json=None, timeout=None, stream=False):
+        called_models.append(url)
+        if "gemini-helium" in url:
+            return FakeStreamResp(
+                503,
+                body={"error": {"message": "High demand"}},
+            )
+        return FakeStreamResp(
+            200,
+            lines=[
+                'data: {"candidates":[{"content":{"parts":[{"text":"internal","thought":true}]}}]}',
+                'data: {"candidates":[{"content":{"parts":[{"text":"Hello "}]}}]}',
+                'data: {"candidates":[{"content":{"parts":[{"text":"world!"}]}}]}',
+            ],
+        )
+
+    old_key = os.environ.get("GEMINI_API_KEY")
+    old_model = os.environ.get("GEMINI_MODEL")
+    try:
+        os.environ["GEMINI_API_KEY"] = "test-live-key"
+        os.environ["GEMINI_MODEL"] = "gemini-helium"
+        with patch("ai_service.requests.post", side_effect=fake_post):
+            chunks = list(
+                ai_service.stream_gemini(
+                    system_instruction="Coach",
+                    user_message="Hi",
+                )
+            )
+            assert chunks == ["Hello ", "world!"]
+            assert len(called_models) == 2
+            assert "gemini-helium" in called_models[0]
+            assert "gemini-4-hydrogen" in called_models[1]
+    finally:
+        ai_service.reset_model_cooldowns()
+        if old_key is None:
+            os.environ.pop("GEMINI_API_KEY", None)
+        else:
+            os.environ["GEMINI_API_KEY"] = old_key
+        if old_model is None:
+            os.environ.pop("GEMINI_MODEL", None)
+        else:
+            os.environ["GEMINI_MODEL"] = old_model
+
+
 
 

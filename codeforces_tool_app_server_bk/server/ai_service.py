@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import threading
+import time
 from typing import Any
 
 import requests
@@ -25,6 +27,36 @@ _DEFAULT_FALLBACK_MODELS = [
 ]
 
 _TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+
+# Thread-safe circuit-breaker cooldown tracker: model -> monotonic expiry timestamp
+_COOLDOWN_LOCK = threading.Lock()
+_MODEL_COOLDOWNS: dict[str, float] = {}
+
+
+def reset_model_cooldowns() -> None:
+    with _COOLDOWN_LOCK:
+        _MODEL_COOLDOWNS.clear()
+
+
+def _cooldown_remaining(model: str) -> float:
+    with _COOLDOWN_LOCK:
+        expires = _MODEL_COOLDOWNS.get(model, 0.0)
+        remaining = expires - time.monotonic()
+        if remaining <= 0:
+            _MODEL_COOLDOWNS.pop(model, None)
+            return 0.0
+        return remaining
+
+
+def _mark_cooldown(model: str, seconds: float, reason: str) -> None:
+    with _COOLDOWN_LOCK:
+        _MODEL_COOLDOWNS[model] = time.monotonic() + seconds
+    print(f"[AI Circuit Breaker] Cooling down '{model}' for {int(seconds)}s ({reason})")
+
+
+def _clear_cooldown(model: str) -> None:
+    with _COOLDOWN_LOCK:
+        _MODEL_COOLDOWNS.pop(model, None)
 
 
 class AIConfigError(Exception):
@@ -193,25 +225,55 @@ def _extract_error_message(res: requests.Response) -> str:
     return detail
 
 
+def _get_runtime_tuning() -> tuple[float, float]:
+    try:
+        model_timeout = float(os.environ.get("GEMINI_MODEL_TIMEOUT", "12").strip())
+    except ValueError:
+        model_timeout = 12.0
+    try:
+        cooldown_sec = float(os.environ.get("GEMINI_COOLDOWN_SECONDS", "180").strip())
+    except ValueError:
+        cooldown_sec = 180.0
+    return max(5.0, model_timeout), max(5.0, cooldown_sec)
+
+
 def call_gemini(
     *,
     system_instruction: str,
     user_message: str,
     history: list[dict[str, str]] | None = None,
-    timeout: int = 120,
+    timeout: float | None = None,
 ) -> str:
     api_key, model_chain, thinking_level = _get_gemini_config()
+    default_timeout, cooldown_seconds = _get_runtime_tuning()
+    per_model_timeout = timeout if timeout is not None else default_timeout
     contents = build_gemini_contents(history or [], user_message)
+
+    # Try healthy (non-cooled-down) models first; only touch cooled-down models if all are down
+    healthy_models: list[str] = []
+    cooled_models: list[tuple[float, str]] = []
+    for m in model_chain:
+        rem = _cooldown_remaining(m)
+        if rem > 0:
+            cooled_models.append((rem, m))
+        else:
+            healthy_models.append(m)
+
+    if healthy_models:
+        ordered_models = healthy_models
+    else:
+        # All models are in cooldown — try the ones closest to recovery first
+        cooled_models.sort(key=lambda x: x[0])
+        ordered_models = [m for _, m in cooled_models]
 
     last_error = "No Gemini models available."
 
-    for idx, model in enumerate(model_chain):
+    for idx, model in enumerate(ordered_models):
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model}:generateContent"
         )
-        # Keep primary generous, fail over faster on fallbacks
-        req_timeout = timeout if idx == 0 else min(timeout, 45)
+        req_timeout = (5.0, per_model_timeout)
         payload = _build_payload(
             system_instruction=system_instruction,
             contents=contents,
@@ -228,8 +290,8 @@ def call_gemini(
                 timeout=req_timeout,
             )
         except requests.RequestException as exc:
-            last_error = f"{model}: network error ({exc})"
-            print(f"[AI Fallback] {last_error}; trying next model...")
+            last_error = f"{model}: network/timeout error ({exc})"
+            _mark_cooldown(model, cooldown_seconds, "timeout/network error")
             continue
 
         # If a model rejects thinkingConfig with 400, retry that same model cleanly without it
@@ -251,7 +313,8 @@ def call_gemini(
                         timeout=req_timeout,
                     )
                 except requests.RequestException as exc:
-                    last_error = f"{model}: network error ({exc})"
+                    last_error = f"{model}: network/timeout error ({exc})"
+                    _mark_cooldown(model, cooldown_seconds, "timeout/network error")
                     continue
 
         if res.status_code == 200:
@@ -267,7 +330,8 @@ def call_gemini(
             if not text:
                 text = "".join(p.get("text", "") for p in parts).strip()
             if text:
-                if idx > 0:
+                _clear_cooldown(model)
+                if idx > 0 or model != model_chain[0]:
                     print(f"[AI Fallback] Served successfully using '{model}'.")
                 return text
             last_error = f"{model}: returned empty response"
@@ -281,10 +345,14 @@ def call_gemini(
         ):
             raise AIRequestError(f"Gemini API error ({res.status_code}): {detail}")
 
-        # Transient spikes (503 high demand, 429 quota, 500/502/504) or 404 model unavailable -> fallback!
+        # Transient spikes (503 high demand, 429 quota, 500/502/504) or 404 -> cooldown + fallback
         if res.status_code in _TRANSIENT_HTTP_CODES or res.status_code == 404:
             last_error = f"Gemini API ({model}, HTTP {res.status_code}): {detail}"
-            print(f"[AI Fallback] {last_error}; switching to next fallback...")
+            _mark_cooldown(
+                model,
+                cooldown_seconds * (5 if res.status_code == 404 else 1),
+                f"HTTP {res.status_code}",
+            )
             continue
 
         raise AIRequestError(f"Gemini API error ({res.status_code}): {detail}")
@@ -295,7 +363,193 @@ def call_gemini(
     )
 
 
-def generate_problem_summary(name: str, contest_id: int, index: str) -> str:
+def _iter_gemini_sse_chunks(
+    res: requests.Response,
+    *,
+    first_token_deadline: float | None = None,
+):
+    """Yield non-thought text chunks from Gemini's `?alt=sse` response stream."""
+    emitted = False
+    for raw_line in res.iter_lines(decode_unicode=True):
+        if (
+            not emitted
+            and first_token_deadline is not None
+            and time.monotonic() > first_token_deadline
+        ):
+            raise requests.ReadTimeout(
+                "Timed out waiting for first visible token"
+            )
+        if not raw_line:
+            continue
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if not data_str or data_str == "[DONE]":
+            continue
+        try:
+            payload = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        candidates = payload.get("candidates") or []
+        if not candidates:
+            continue
+        parts = candidates[0].get("content", {}).get("parts") or []
+        for p in parts:
+            if p.get("thought"):
+                continue
+            chunk = p.get("text")
+            if chunk:
+                emitted = True
+                yield chunk
+
+
+def stream_gemini(
+    *,
+    system_instruction: str,
+    user_message: str,
+    history: list[dict[str, str]] | None = None,
+    timeout: float | None = None,
+):
+    """
+    Yield text chunks from Gemini `:streamGenerateContent?alt=sse` with
+    fast failover timeout + 60s circuit-breaker cooldown across the model chain.
+    """
+    api_key, model_chain, thinking_level = _get_gemini_config()
+    default_timeout, cooldown_seconds = _get_runtime_tuning()
+    per_model_timeout = timeout if timeout is not None else default_timeout
+    contents = build_gemini_contents(history or [], user_message)
+
+    healthy_models: list[str] = []
+    cooled_models: list[tuple[float, str]] = []
+    for m in model_chain:
+        rem = _cooldown_remaining(m)
+        if rem > 0:
+            cooled_models.append((rem, m))
+        else:
+            healthy_models.append(m)
+
+    if healthy_models:
+        ordered_models = healthy_models
+    else:
+        cooled_models.sort(key=lambda x: x[0])
+        ordered_models = [m for _, m in cooled_models]
+
+    last_error = "No Gemini models available."
+
+    for idx, model in enumerate(ordered_models):
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:streamGenerateContent"
+        )
+        req_timeout = (5.0, per_model_timeout)
+        payload = _build_payload(
+            system_instruction=system_instruction,
+            contents=contents,
+            model=model,
+            thinking_level=thinking_level,
+            include_thinking_config=True,
+        )
+
+        emitted_any = False
+        try:
+            res = requests.post(
+                url,
+                params={"alt": "sse", "key": api_key},
+                json=payload,
+                timeout=req_timeout,
+                stream=True,
+            )
+        except requests.RequestException as exc:
+            last_error = f"{model}: network/timeout error ({exc})"
+            _mark_cooldown(model, cooldown_seconds, "stream timeout/network error")
+            continue
+
+        # Retry without thinkingConfig if model rejects it with 400
+        if res.status_code == 400 and "generationConfig" in payload:
+            err_msg = _extract_error_message(res)
+            res.close()
+            if "thinking" in err_msg.lower():
+                retry_payload = _build_payload(
+                    system_instruction=system_instruction,
+                    contents=contents,
+                    model=model,
+                    thinking_level=thinking_level,
+                    include_thinking_config=False,
+                )
+                try:
+                    res = requests.post(
+                        url,
+                        params={"alt": "sse", "key": api_key},
+                        json=retry_payload,
+                        timeout=req_timeout,
+                        stream=True,
+                    )
+                except requests.RequestException as exc:
+                    last_error = f"{model}: network/timeout error ({exc})"
+                    _mark_cooldown(
+                        model, cooldown_seconds, "stream timeout/network error"
+                    )
+                    continue
+            else:
+                if "api key" in err_msg.lower():
+                    raise AIRequestError(f"Gemini API error (400): {err_msg}")
+                raise AIRequestError(f"Gemini API error (400): {err_msg}")
+
+        if res.status_code == 200:
+            first_token_deadline = time.monotonic() + per_model_timeout
+            try:
+                for chunk in _iter_gemini_sse_chunks(
+                    res, first_token_deadline=first_token_deadline
+                ):
+                    if not emitted_any:
+                        _clear_cooldown(model)
+                        if idx > 0 or model != model_chain[0]:
+                            print(f"[AI Stream Fallback] Streaming via '{model}'.")
+                        emitted_any = True
+                    yield chunk
+            except requests.RequestException as exc:
+                res.close()
+                if emitted_any:
+                    return  # Already delivered partial stream; end cleanly
+                last_error = f"{model}: stream interrupted ({exc})"
+                _mark_cooldown(model, cooldown_seconds, "stream read timeout")
+                continue
+            finally:
+                res.close()
+
+            if emitted_any:
+                return
+            last_error = f"{model}: empty stream"
+            continue
+
+        detail = _extract_error_message(res)
+        status_code = res.status_code
+        res.close()
+
+        if status_code in (401, 403) or (
+            status_code == 400 and "api key" in detail.lower()
+        ):
+            raise AIRequestError(f"Gemini API error ({status_code}): {detail}")
+
+        if status_code in _TRANSIENT_HTTP_CODES or status_code == 404:
+            last_error = f"Gemini API ({model}, HTTP {status_code}): {detail}"
+            _mark_cooldown(
+                model,
+                cooldown_seconds * (5 if status_code == 404 else 1),
+                f"HTTP {status_code}",
+            )
+            continue
+
+        raise AIRequestError(f"Gemini API error ({status_code}): {detail}")
+
+    raise AIRequestError(
+        f"All configured Gemini models ({', '.join(model_chain)}) are currently busy or unavailable. "
+        f"Last error: {last_error}"
+    )
+
+
+def _problem_summary_prompts(name: str, contest_id: int, index: str) -> tuple[str, str]:
     system_instruction = (
         "You are a concise competitive programming assistant. "
         "Never fabricate constraints or input formats you are not certain about; "
@@ -311,7 +565,17 @@ def generate_problem_summary(name: str, contest_id: int, index: str) -> str:
         "If you are not sure about the exact statement of this specific problem, "
         "state that clearly instead of guessing."
     )
-    return call_gemini(system_instruction=system_instruction, user_message=prompt)
+    return system_instruction, prompt
+
+
+def generate_problem_summary(name: str, contest_id: int, index: str) -> str:
+    sys_inst, prompt = _problem_summary_prompts(name, contest_id, index)
+    return call_gemini(system_instruction=sys_inst, user_message=prompt)
+
+
+def stream_problem_summary(name: str, contest_id: int, index: str):
+    sys_inst, prompt = _problem_summary_prompts(name, contest_id, index)
+    yield from stream_gemini(system_instruction=sys_inst, user_message=prompt)
 
 
 def generate_recommendations(
@@ -363,15 +627,13 @@ def generate_recommendations(
     return selected
 
 
-def generate_hint(
+def _hint_system_prompt(
     *,
     problem_name: str,
     contest_id: int,
     index: str,
     tags: list[Any],
     rating: int,
-    user_query: str,
-    history: list[dict[str, str]],
     tutorial_context: str | None,
 ) -> str:
     tag_str = ", ".join(str(t) for t in tags) if tags else "unknown"
@@ -394,7 +656,28 @@ def generate_hint(
             "\nNo official tutorial was retrieved. Use your knowledge carefully and "
             "tag your response with '[Source: Internal Knowledge]'."
         )
+    return socratic_prompt
 
+
+def generate_hint(
+    *,
+    problem_name: str,
+    contest_id: int,
+    index: str,
+    tags: list[Any],
+    rating: int,
+    user_query: str,
+    history: list[dict[str, str]],
+    tutorial_context: str | None,
+) -> str:
+    socratic_prompt = _hint_system_prompt(
+        problem_name=problem_name,
+        contest_id=contest_id,
+        index=index,
+        tags=tags,
+        rating=rating,
+        tutorial_context=tutorial_context,
+    )
     return call_gemini(
         system_instruction=socratic_prompt,
         user_message=user_query,
@@ -402,11 +685,37 @@ def generate_hint(
     )
 
 
-def generate_contest_strategy(
+def stream_hint(
+    *,
+    problem_name: str,
+    contest_id: int,
+    index: str,
+    tags: list[Any],
+    rating: int,
+    user_query: str,
+    history: list[dict[str, str]],
+    tutorial_context: str | None,
+):
+    socratic_prompt = _hint_system_prompt(
+        problem_name=problem_name,
+        contest_id=contest_id,
+        index=index,
+        tags=tags,
+        rating=rating,
+        tutorial_context=tutorial_context,
+    )
+    yield from stream_gemini(
+        system_instruction=socratic_prompt,
+        user_message=user_query,
+        history=history,
+    )
+
+
+def _contest_strategy_prompts(
     handle: str,
     contest_id: int,
     analysis: dict[str, Any],
-) -> str:
+) -> tuple[str, str]:
     contest_info = analysis.get("contest_info") or analysis.get("last_contest")
     prompt = (
         f"USER: {handle} (Contest {contest_id})\n\n"
@@ -420,20 +729,34 @@ def generate_contest_strategy(
         "- What to avoid early\n"
         "- What to practice before the next contest"
     )
-    return call_gemini(
-        system_instruction=(
-            "You are a world-class Competitive Programming coach. "
-            "Analyze contest performance and give concise, actionable advice."
-        ),
-        user_message=prompt,
+    system_instruction = (
+        "You are a world-class Competitive Programming coach. "
+        "Analyze contest performance and give concise, actionable advice."
     )
+    return system_instruction, prompt
 
 
-def generate_mentor_reply(
+def generate_contest_strategy(
+    handle: str,
+    contest_id: int,
+    analysis: dict[str, Any],
+) -> str:
+    sys_inst, prompt = _contest_strategy_prompts(handle, contest_id, analysis)
+    return call_gemini(system_instruction=sys_inst, user_message=prompt)
+
+
+def stream_contest_strategy(
+    handle: str,
+    contest_id: int,
+    analysis: dict[str, Any],
+):
+    sys_inst, prompt = _contest_strategy_prompts(handle, contest_id, analysis)
+    yield from stream_gemini(system_instruction=sys_inst, user_message=prompt)
+
+
+def _mentor_system_prompt(
     *,
     handle: str,
-    user_message: str,
-    history: list[dict[str, str]],
     recent_contests: list[dict[str, Any]],
     recent_submissions: list[dict[str, Any]],
     lifetime_stats: dict[str, Any],
@@ -452,7 +775,7 @@ def generate_mentor_reply(
     weak_tags = lifetime_stats.get("top_weak_tags") or []
     weak_tags_str = ", ".join(str(t) for t in weak_tags) if weak_tags else "None identified"
 
-    system_instruction = (
+    return (
         f"You are an expert Competitive Programming Mentor for Codeforces user '{handle}'.\n\n"
         f"RECENT CONTEST PERFORMANCE (Last 4):\n{contest_summary}\n\n"
         f"RECENT SUBMISSION ACTIVITY (Last 20):\n{sub_summary}\n\n"
@@ -469,7 +792,45 @@ def generate_mentor_reply(
         "4. Base advice on their actual rating trend, recent submissions, and weak tags."
     )
 
+
+def generate_mentor_reply(
+    *,
+    handle: str,
+    user_message: str,
+    history: list[dict[str, str]],
+    recent_contests: list[dict[str, Any]],
+    recent_submissions: list[dict[str, Any]],
+    lifetime_stats: dict[str, Any],
+) -> str:
+    system_instruction = _mentor_system_prompt(
+        handle=handle,
+        recent_contests=recent_contests,
+        recent_submissions=recent_submissions,
+        lifetime_stats=lifetime_stats,
+    )
     return call_gemini(
+        system_instruction=system_instruction,
+        user_message=user_message,
+        history=history,
+    )
+
+
+def stream_mentor_reply(
+    *,
+    handle: str,
+    user_message: str,
+    history: list[dict[str, str]],
+    recent_contests: list[dict[str, Any]],
+    recent_submissions: list[dict[str, Any]],
+    lifetime_stats: dict[str, Any],
+):
+    system_instruction = _mentor_system_prompt(
+        handle=handle,
+        recent_contests=recent_contests,
+        recent_submissions=recent_submissions,
+        lifetime_stats=lifetime_stats,
+    )
+    yield from stream_gemini(
         system_instruction=system_instruction,
         user_message=user_message,
         history=history,
