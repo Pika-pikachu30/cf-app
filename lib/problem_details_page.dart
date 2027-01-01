@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'ai_hint_page.dart';
 import 'api_service.dart';
 import 'services/smooth_text_streamer.dart';
 import 'theme/app_theme.dart';
+import 'widgets/app_markdown.dart';
 
 class ProblemDetailsPage extends StatefulWidget {
   final Map<String, dynamic> problem;
@@ -206,24 +206,13 @@ class _ProblemDetailsPageState extends State<ProblemDetailsPage> {
                                   color: AppTheme.accent),
                             ),
                           )
-                        : MarkdownBody(
-                            data: _streamingSummary
-                                ? "$_summaryText ▍"
-                                : _summaryText,
-                            selectable: !_streamingSummary,
-                            styleSheet: MarkdownStyleSheet(
-                              p: const TextStyle(
-                                color: AppTheme.textSecondary,
-                                fontSize: 15.5,
-                                height: 1.6,
-                              ),
-                              strong: const TextStyle(
-                                color: AppTheme.textPrimary,
-                                fontWeight: FontWeight.w700,
-                              ),
-                              listBullet: const TextStyle(
-                                  color: AppTheme.accentSoft, fontSize: 15.5),
-                            ),
+                        : AppMarkdown(
+                            data: _summaryText,
+                            isStreaming: _streamingSummary,
+                            textColor: AppTheme.textSecondary,
+                            strongColor: AppTheme.textPrimary,
+                            fontSize: 15.5,
+                            lineHeight: 1.6,
                           ),
                   ),
                   if (tags.isNotEmpty) ...[

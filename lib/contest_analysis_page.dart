@@ -1,11 +1,11 @@
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_markdown/flutter_markdown.dart';
 import 'api_service.dart';
 import 'problem_details_page.dart';
 import 'services/cf_repository.dart';
 import 'services/smooth_text_streamer.dart';
 import 'theme/app_theme.dart';
+import 'widgets/app_markdown.dart';
 
 class ContestAnalysisPage extends StatefulWidget {
   final String handle;
@@ -895,17 +895,13 @@ class _ContestAnalysisPageState extends State<ContestAnalysisPage> {
               ],
             )
           else
-            MarkdownBody(
-              data: streamingAi ? "$aiStrategy ▍" : aiStrategy,
-              selectable: !streamingAi,
-              styleSheet: MarkdownStyleSheet(
-                p: const TextStyle(
-                    color: AppTheme.textSecondary, fontSize: 15, height: 1.6),
-                strong: const TextStyle(
-                    color: AppTheme.textPrimary, fontWeight: FontWeight.w700),
-                listBullet: const TextStyle(
-                    color: AppTheme.accentSoft, fontSize: 15),
-              ),
+            AppMarkdown(
+              data: aiStrategy,
+              isStreaming: streamingAi,
+              textColor: AppTheme.textSecondary,
+              strongColor: AppTheme.textPrimary,
+              fontSize: 15,
+              lineHeight: 1.6,
             ),
         ],
       ),

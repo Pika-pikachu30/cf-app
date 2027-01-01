@@ -561,7 +561,9 @@ def _problem_summary_prompts(name: str, contest_id: int, index: str) -> tuple[st
         "1. Core task\n"
         "2. Key difficulty / algorithmic idea (no full solution spoilers)\n"
         "3. Input/output goal\n"
-        "4. Use **bold** for key terms and plain text for math (e.g., N <= 10^5, no LaTeX).\n"
+        "4. Use **bold** for key terms and standard LaTeX math with `$...$` for inline expressions "
+        "(e.g., `$a_i + X$`, `$a_i \\le V$`, `$2 \\cdot 10^5$`, `$\\mathcal{O}(N \\log N)$`) "
+        "and `$$...$$` for key standalone formulas.\n"
         "If you are not sure about the exact statement of this specific problem, "
         "state that clearly instead of guessing."
     )
@@ -643,7 +645,8 @@ def _hint_system_prompt(
         "RULES:\n"
         "- Give progressive, small hints rather than spoiling the full solution or pasting complete code, "
         "unless the student explicitly asks for the full solution.\n"
-        "- Use **bold** for key terms and backticks for math variables/formulas like `x = a + b` (avoid raw LaTeX).\n"
+        "- Use **bold** for key terms, inline LaTeX `$...$` for variables/math/complexity "
+        "(e.g., `$a_i \\le V$`, `$\\mathcal{O}(n \\log n)$`), and `$$...$$` for standalone recurrences or equations.\n"
     )
     if tutorial_context and tutorial_context.strip():
         socratic_prompt += (
@@ -731,7 +734,8 @@ def _contest_strategy_prompts(
     )
     system_instruction = (
         "You are a world-class Competitive Programming coach. "
-        "Analyze contest performance and give concise, actionable advice."
+        "Analyze contest performance and give concise, actionable advice. "
+        "Use standard LaTeX (`$...$`) whenever writing mathematical formulas or complexity bounds."
     )
     return system_instruction, prompt
 
@@ -789,7 +793,8 @@ def _mentor_system_prompt(
         "1. Greetings ('hi', 'hello'): ONE friendly sentence + ONE clarifying question, then stop.\n"
         "2. Normal questions: 3-6 concise bullet points, no walls of text.\n"
         "3. Long explanations ONLY if the user explicitly asks.\n"
-        "4. Base advice on their actual rating trend, recent submissions, and weak tags."
+        "4. Base advice on their actual rating trend, recent submissions, and weak tags.\n"
+        "5. Use standard LaTeX (`$...$` inline, `$$...$$` display) for mathematical formulas, inequalities, and complexity notation."
     )
 
 

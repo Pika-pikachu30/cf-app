@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_markdown/flutter_markdown.dart';
 import 'api_service.dart';
 import 'services/smooth_text_streamer.dart';
 import 'theme/app_theme.dart';
+import 'widgets/app_markdown.dart';
 
 class AiMentorPage extends StatefulWidget {
   final String handle;
@@ -202,35 +202,13 @@ class _AiMentorPageState extends State<AiMentorPage> {
                                     height: 1.45,
                                   ),
                                 )
-                              : MarkdownBody(
-                                  data: isStreamingThis
-                                      ? "${msg['text']!} ▍"
-                                      : msg['text']!,
-                                  selectable: !isStreamingThis,
-                                  styleSheet: MarkdownStyleSheet(
-                                    p: const TextStyle(
-                                      color: AppTheme.textPrimary,
-                                      fontSize: 15.5,
-                                      height: 1.55,
-                                    ),
-                                    strong: const TextStyle(
-                                      color: AppTheme.accentSoft,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                    listBullet: const TextStyle(
-                                        color: AppTheme.accentSoft,
-                                        fontSize: 15.5),
-                                    code: const TextStyle(
-                                      color: AppTheme.cyan,
-                                      backgroundColor: AppTheme.bg,
-                                      fontFamily: AppTheme.fontMono,
-                                      fontSize: 14,
-                                    ),
-                                    codeblockDecoration: BoxDecoration(
-                                      color: AppTheme.bg,
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                  ),
+                              : AppMarkdown(
+                                  data: msg['text']!,
+                                  isStreaming: isStreamingThis,
+                                  textColor: AppTheme.textPrimary,
+                                  strongColor: AppTheme.accentSoft,
+                                  fontSize: 15.5,
+                                  lineHeight: 1.55,
                                 ),
                         ),
                       );

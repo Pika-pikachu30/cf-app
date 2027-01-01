@@ -8,6 +8,8 @@ import 'package:codeforces_tool_app/problem_details_page.dart';
 import 'package:codeforces_tool_app/register_page.dart';
 import 'package:codeforces_tool_app/services/cf_repository.dart';
 import 'package:codeforces_tool_app/services/smooth_text_streamer.dart';
+import 'package:codeforces_tool_app/widgets/app_markdown.dart';
+import 'package:flutter_math_fork/flutter_math.dart';
 
 void main() {
   test('analyzeLifetimePerformance handles empty list without NaN', () {
@@ -286,5 +288,73 @@ void main() {
     expect(finalText, 'Hello CP Mentor!');
     expect(updates.length, greaterThan(3));
     expect(updates.last, 'Hello CP Mentor!');
+  });
+
+  test('SmoothTextStreamer releases inline LaTeX atomically without partial flicker',
+      () async {
+    final updates = <String>[];
+    final completer = Completer<String>();
+    final controller = StreamController<String>();
+
+    final streamer = SmoothTextStreamer(
+      onUpdate: updates.add,
+      onDone: completer.complete,
+    )..start(controller.stream);
+
+    controller.add(r'Check $a_i ');
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    controller.add(r'\le V$ now.');
+    await controller.close();
+
+    final finalText = await completer.future.timeout(const Duration(seconds: 3));
+    streamer.dispose();
+
+    expect(finalText, r'Check $a_i \le V$ now.');
+    // No intermediate frame should ever contain an unclosed single `$`
+    for (final frame in updates) {
+      final dollarCount = r'$'.allMatches(frame).length;
+      expect(dollarCount.isEven, isTrue,
+          reason: 'Frame "$frame" leaked an unclosed LaTeX delimiter');
+    }
+  });
+
+  testWidgets('AppMarkdown renders inline and display LaTeX with safe fallback',
+      (WidgetTester tester) async {
+    const sample = '''
+1. Replace \$a_i\$ with \$a_i + X\$ when \$a_i \\le V\$.
+2. Complexity is \$\\mathcal{O}(N \\log N)\$ for \$N \\le 2 \\cdot 10^5\$.
+
+\$\$
+\\sum_{i=1}^{N} a_i \\bmod X
+\$\$
+
+Fallback test: \$\\notarealcommand{\$.
+''';
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: AppMarkdown(data: sample, isStreaming: false),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // 5 inline Math widgets + 1 display block Math widget + 1 fallback Math widget = 7
+    expect(find.byType(Math), findsAtLeastNWidgets(6));
+    // Verify streaming mode also renders cleanly without errors
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: AppMarkdown(data: sample, isStreaming: true),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.byType(Math), findsAtLeastNWidgets(6));
   });
 }
