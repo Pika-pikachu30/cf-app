@@ -1,4 +1,7 @@
+import 'dart:math' as math;
+import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
+import '../theme/app_theme.dart';
 
 class RatingChart extends StatelessWidget {
   final Map<int, int> data;
@@ -8,83 +11,167 @@ class RatingChart extends StatelessWidget {
   Widget build(BuildContext context) {
     final keys = data.keys.toList()..sort();
 
-    // 1. Find the maximum value to normalize bar heights
-    final maxSolved =
-        data.values.isEmpty ? 1 : data.values.reduce((a, b) => a > b ? a : b);
-
-    const baseColor = Color(0xFF212436);
-    const chartHeight = 180.0; // Fixed height for the chart area
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          "Problem Rating Distribution",
-          style: TextStyle(
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-            color: Colors.white,
-          ),
+    if (keys.isEmpty) {
+      return const AppCard(
+        child: EmptyStateView(
+          icon: Icons.bar_chart_rounded,
+          title: "No Rated Problems Solved Yet",
+          subtitle:
+              "Once you solve rated problems on Codeforces, your unique difficulty breakdown will appear here.",
         ),
-        const SizedBox(height: 20),
+      );
+    }
 
-        // Use a fixed height container to prevent overflow
-        SizedBox(
-          height: chartHeight + 40, // Extra space for labels
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: keys.map((k) {
-              final v = data[k]!;
+    final maxSolved = data.values.reduce(math.max);
+    final yMax = math.max(4, (maxSolved * 1.2).ceil()).toDouble();
+    final totalRatedUnique = data.values.fold<int>(0, (sum, v) => sum + v);
 
-              // 2. Calculate proportional height (normalized)
-              // This ensures the tallest bar is exactly 'chartHeight' pixels
-              double normalizedHeight = (v / maxSolved) * chartHeight;
+    // Ensure every bar has comfortable width; scroll horizontally when many buckets exist
+    final double chartWidth = math.max(340, keys.length * 48.0);
 
-              return Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    Text(
-                      "$v",
-                      style: const TextStyle(
-                          fontSize: 10, color: Color(0xFF7B61FF)),
+    return AppCard(
+      padding: const EdgeInsets.fromLTRB(18, 18, 18, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SectionHeader(
+            title: "Difficulty",
+            trailing: Text(
+              "$totalRatedUnique solved",
+              style: AppTheme.mono(
+                color: AppTheme.textSecondary,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          const SizedBox(height: 18),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: SizedBox(
+              width: chartWidth,
+              height: 240,
+              child: BarChart(
+                BarChartData(
+                  maxY: yMax,
+                  minY: 0,
+                  alignment: BarChartAlignment.spaceAround,
+                  gridData: FlGridData(
+                    show: true,
+                    drawVerticalLine: false,
+                    horizontalInterval: math.max(1, (yMax / 4).ceilToDouble()),
+                    getDrawingHorizontalLine: (_) => FlLine(
+                      color: AppTheme.border.withValues(alpha: 0.5),
+                      strokeWidth: 1,
                     ),
-                    const SizedBox(height: 4),
-
-                    // The Bar
-                    Container(
-                      margin: const EdgeInsets.symmetric(horizontal: 4),
-                      height: normalizedHeight, // Safe, proportional height
-                      decoration: BoxDecoration(
-                        color: baseColor,
-                        borderRadius: BorderRadius.circular(6),
-                        gradient: const LinearGradient(
-                          begin: Alignment.bottomCenter,
-                          end: Alignment.topCenter,
-                          colors: [Color(0xFF7B61FF), Color(0xFFA78BFA)],
-                        ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withOpacity(0.3),
-                            offset: const Offset(2, 2),
-                            blurRadius: 4,
+                  ),
+                  borderData: FlBorderData(show: false),
+                  barTouchData: BarTouchData(
+                    enabled: true,
+                    touchTooltipData: BarTouchTooltipData(
+                      tooltipBgColor: AppTheme.surfaceElevated,
+                      tooltipRoundedRadius: 10,
+                      getTooltipItem: (group, groupIndex, rod, rodIndex) {
+                        final rating = keys[group.x.toInt()];
+                        final count = rod.toY.round();
+                        return BarTooltipItem(
+                          "Rating $rating\n",
+                          AppTheme.mono(
+                            color: AppTheme.accentSoft,
+                            fontWeight: FontWeight.w700,
+                            fontSize: 13.5,
                           ),
-                        ],
+                          children: [
+                            TextSpan(
+                              text: "$count solved",
+                              style: const TextStyle(
+                                color: AppTheme.textPrimary,
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                  titlesData: FlTitlesData(
+                    topTitles: const AxisTitles(
+                        sideTitles: SideTitles(showTitles: false)),
+                    rightTitles: const AxisTitles(
+                        sideTitles: SideTitles(showTitles: false)),
+                    leftTitles: AxisTitles(
+                      sideTitles: SideTitles(
+                        showTitles: true,
+                        reservedSize: 36,
+                        interval: math.max(1, (yMax / 4).ceilToDouble()),
+                        getTitlesWidget: (value, meta) {
+                          if (value == meta.max) return const SizedBox.shrink();
+                          return Text(
+                            "${value.toInt()}",
+                            style: AppTheme.mono(
+                              color: AppTheme.textSecondary,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          );
+                        },
                       ),
                     ),
-                    const SizedBox(height: 8),
-                    Text(
-                      "$k",
-                      style:
-                          const TextStyle(fontSize: 9, color: Colors.white54),
+                    bottomTitles: AxisTitles(
+                      sideTitles: SideTitles(
+                        showTitles: true,
+                        reservedSize: 32,
+                        getTitlesWidget: (value, meta) {
+                          final idx = value.toInt();
+                          if (idx < 0 || idx >= keys.length) {
+                            return const SizedBox.shrink();
+                          }
+                          final r = keys[idx];
+                          return Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: Text(
+                              "$r",
+                              style: AppTheme.mono(
+                                color: AppTheme.textSecondary,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          );
+                        },
+                      ),
                     ),
-                  ],
+                  ),
+                  barGroups: List.generate(keys.length, (i) {
+                    final rating = keys[i];
+                    final count = data[rating]!.toDouble();
+                    return BarChartGroupData(
+                      x: i,
+                      barRods: [
+                        BarChartRodData(
+                          toY: count,
+                          width: 22,
+                          borderRadius: const BorderRadius.vertical(
+                              top: Radius.circular(7)),
+                          gradient: LinearGradient(
+                            begin: Alignment.bottomCenter,
+                            end: Alignment.topCenter,
+                            colors: [
+                              AppTheme.accent.withValues(alpha: 0.45),
+                              AppTheme.accentSoft,
+                            ],
+                          ),
+                        ),
+                      ],
+                    );
+                  }),
                 ),
-              );
-            }).toList(),
+              ),
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }

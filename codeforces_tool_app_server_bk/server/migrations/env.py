@@ -1,6 +1,10 @@
 from logging.config import fileConfig
+import os
 import sys
 from pathlib import Path
+from dotenv import load_dotenv
+
+load_dotenv()
 
 from sqlalchemy import engine_from_config, pool
 from alembic import context
@@ -9,6 +13,11 @@ from alembic import context
 # Alembic Config
 # -----------------------------
 config = context.config
+if os.environ.get("DATABASE_URL"):
+    db_url = os.environ["DATABASE_URL"]
+    if db_url.startswith("postgres://"):
+        db_url = db_url.replace("postgres://", "postgresql://", 1)
+    config.set_main_option("sqlalchemy.url", db_url)
 
 # Logging
 if config.config_file_name is not None:

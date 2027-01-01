@@ -1,0 +1,305 @@
+import json
+import os
+import re
+from typing import Any
+
+import requests
+from dotenv import load_dotenv
+
+load_dotenv()
+
+_PLACEHOLDER_KEYS = {
+    "",
+    "YOUR_GEMINI_API_KEY_HERE",
+    "your_gemini_api_key_here",
+}
+
+
+class AIConfigError(Exception):
+    """Raised when GEMINI_API_KEY is missing or unconfigured on the server."""
+
+
+class AIRequestError(Exception):
+    """Raised when the upstream Gemini API call fails."""
+
+
+def _get_gemini_config() -> tuple[str, str]:
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if api_key in _PLACEHOLDER_KEYS:
+        raise AIConfigError(
+            "AI features are not configured on the server. "
+            "Set GEMINI_API_KEY in the backend .env file and restart the server."
+        )
+    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    return api_key, model
+
+
+def build_gemini_contents(
+    history: list[dict[str, str]],
+    user_message: str,
+) -> list[dict[str, Any]]:
+    """
+    Build properly alternating Gemini `contents` turns (`user` / `model`).
+    - Drops empty turns.
+    - Merges consecutive same-role turns so Gemini never rejects malformed chats.
+    - Avoids duplicating `user_message` if the caller accidentally left it at the tail.
+    """
+    normalized: list[dict[str, str]] = []
+    for turn in history:
+        role = turn.get("role", "user")
+        if role not in ("user", "model"):
+            role = "user"
+        text = (turn.get("text") or "").strip()
+        if not text:
+            continue
+        if normalized and normalized[-1]["role"] == role:
+            normalized[-1]["text"] += "\n\n" + text
+        else:
+            normalized.append({"role": role, "text": text})
+
+    cleaned_message = user_message.strip()
+    if cleaned_message:
+        if (
+            normalized
+            and normalized[-1]["role"] == "user"
+            and normalized[-1]["text"].strip() == cleaned_message
+        ):
+            pass  # Already at tail; do not duplicate
+        elif normalized and normalized[-1]["role"] == "user":
+            normalized[-1]["text"] += "\n\n" + cleaned_message
+        else:
+            normalized.append({"role": "user", "text": cleaned_message})
+
+    # Gemini expects the first turn in `contents` to be `user`
+    while normalized and normalized[0]["role"] != "user":
+        normalized.pop(0)
+
+    return [
+        {"role": turn["role"], "parts": [{"text": turn["text"]}]}
+        for turn in normalized
+    ]
+
+
+def call_gemini(
+    *,
+    system_instruction: str,
+    user_message: str,
+    history: list[dict[str, str]] | None = None,
+    timeout: int = 30,
+) -> str:
+    api_key, model = _get_gemini_config()
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model}:generateContent"
+    )
+    contents = build_gemini_contents(history or [], user_message)
+    payload: dict[str, Any] = {
+        "system_instruction": {"parts": [{"text": system_instruction}]},
+        "contents": contents,
+    }
+
+    try:
+        res = requests.post(
+            url,
+            params={"key": api_key},
+            json=payload,
+            timeout=timeout,
+        )
+    except requests.RequestException as exc:
+        raise AIRequestError(f"Failed to contact Gemini API: {exc}") from exc
+
+    if res.status_code != 200:
+        detail = res.text[:300]
+        raise AIRequestError(f"Gemini API returned HTTP {res.status_code}: {detail}")
+
+    data = res.json()
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise AIRequestError("Gemini returned no candidates.")
+
+    parts = candidates[0].get("content", {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts).strip()
+    if not text:
+        raise AIRequestError("Gemini returned an empty response.")
+    return text
+
+
+def generate_problem_summary(name: str, contest_id: int, index: str) -> str:
+    system_instruction = (
+        "You are a concise competitive programming assistant. "
+        "Never fabricate constraints or input formats you are not certain about; "
+        "if you do not know the exact problem statement with certainty, clearly say so "
+        "and advise opening the official Codeforces statement."
+    )
+    prompt = (
+        f"Summarize Codeforces problem '{name}' ({contest_id}{index}) in 5 to 8 concise sentences:\n"
+        "1. Core task\n"
+        "2. Key difficulty / algorithmic idea (no full solution spoilers)\n"
+        "3. Input/output goal\n"
+        "4. Use **bold** for key terms and plain text for math (e.g., N <= 10^5, no LaTeX).\n"
+        "If you are not sure about the exact statement of this specific problem, "
+        "state that clearly instead of guessing."
+    )
+    return call_gemini(system_instruction=system_instruction, user_message=prompt)
+
+
+def generate_recommendations(
+    candidates: list[dict[str, Any]],
+    weak_tags: list[str],
+    current_rating: int,
+) -> list[dict[str, Any]]:
+    if not candidates:
+        return []
+
+    candidate_lines = "\n".join(
+        f"[{i}] {c.get('name', 'Unknown')} "
+        f"(Rating: {c.get('rating', '?')}, Tags: {c.get('tags', [])})"
+        for i, c in enumerate(candidates)
+    )
+    prompt = (
+        "TASK: Select up to 5 problems from the list below.\n"
+        "RULES:\n"
+        f"1. Prioritize problems near or slightly above rating {current_rating}.\n"
+        f"2. Focus on weak topics when available: {', '.join(weak_tags) or 'general practice'}.\n"
+        '3. Return ONLY a valid JSON array of objects: [{"index": int, "reason": "string"}]\n\n'
+        f"LIST:\n{candidate_lines}"
+    )
+
+    raw = call_gemini(
+        system_instruction="You are a Codeforces coach. Output ONLY valid JSON with no markdown fences.",
+        user_message=prompt,
+    )
+    cleaned = re.sub(r"```json|```", "", raw).strip()
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, list):
+        return []
+
+    selected: list[dict[str, Any]] = []
+    seen_indices: set[int] = set()
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        idx = item.get("index")
+        if (
+            isinstance(idx, int)
+            and 0 <= idx < len(candidates)
+            and idx not in seen_indices
+        ):
+            seen_indices.add(idx)
+            entry = dict(candidates[idx])
+            entry["aiReason"] = str(item.get("reason") or "Recommended for your profile.")
+            selected.append(entry)
+    return selected
+
+
+def generate_hint(
+    *,
+    problem_name: str,
+    contest_id: int,
+    index: str,
+    tags: list[Any],
+    rating: int,
+    user_query: str,
+    history: list[dict[str, str]],
+    tutorial_context: str | None,
+) -> str:
+    tag_str = ", ".join(str(t) for t in tags) if tags else "unknown"
+    socratic_prompt = (
+        f"You are a Socratic Competitive Programming Coach for Codeforces problem "
+        f"'{problem_name}' ({contest_id}{index}, rating {rating}, tags: {tag_str}).\n"
+        "RULES:\n"
+        "- Give progressive, small hints rather than spoiling the full solution or pasting complete code, "
+        "unless the student explicitly asks for the full solution.\n"
+        "- Use **bold** for key terms and backticks for math variables/formulas like `x = a + b` (avoid raw LaTeX).\n"
+    )
+    if tutorial_context and tutorial_context.strip():
+        socratic_prompt += (
+            f"\nOFFICIAL TUTORIAL CONTEXT PROVIDED:\n{tutorial_context[:4000]}\n\n"
+            "Start your first hint with '[Source: Editorial]'. "
+            "If you fall back to general knowledge, tag with '[Source: Internal Knowledge]'."
+        )
+    else:
+        socratic_prompt += (
+            "\nNo official tutorial was retrieved. Use your knowledge carefully and "
+            "tag your response with '[Source: Internal Knowledge]'."
+        )
+
+    return call_gemini(
+        system_instruction=socratic_prompt,
+        user_message=user_query,
+        history=history,
+    )
+
+
+def generate_contest_strategy(
+    handle: str,
+    contest_id: int,
+    analysis: dict[str, Any],
+) -> str:
+    contest_info = analysis.get("contest_info") or analysis.get("last_contest")
+    prompt = (
+        f"USER: {handle} (Contest {contest_id})\n\n"
+        f"First solved problem:\n{analysis.get('solved_first')}\n\n"
+        f"Failed difficulty counts:\n{analysis.get('failed_difficulties')}\n\n"
+        f"Common mistakes (verdicts):\n{analysis.get('mistakes')}\n\n"
+        f"Contest rating result:\n{contest_info}\n\n"
+        "TASK:\n"
+        "Give a sharp, practical strategy with bullet points covering:\n"
+        "- What problems to start with\n"
+        "- What to avoid early\n"
+        "- What to practice before the next contest"
+    )
+    return call_gemini(
+        system_instruction=(
+            "You are a world-class Competitive Programming coach. "
+            "Analyze contest performance and give concise, actionable advice."
+        ),
+        user_message=prompt,
+    )
+
+
+def generate_mentor_reply(
+    *,
+    handle: str,
+    user_message: str,
+    history: list[dict[str, str]],
+    recent_contests: list[dict[str, Any]],
+    recent_submissions: list[dict[str, Any]],
+    lifetime_stats: dict[str, Any],
+) -> str:
+    contest_summary = "\n".join(
+        f"- {c.get('contestName', 'Contest')}: Rank {c.get('rank', '?')}, "
+        f"Rating Change: {(c.get('newRating', 0) - c.get('oldRating', 0)):+d}"
+        for c in recent_contests
+    ) or "- No recent rated contests."
+
+    sub_summary = "\n".join(
+        f"- {s.get('name', 'Problem')} ({s.get('rating', 'Unrated')}): {s.get('verdict', 'UNKNOWN')}"
+        for s in recent_submissions
+    ) or "- No recent submissions."
+
+    weak_tags = lifetime_stats.get("top_weak_tags") or []
+    weak_tags_str = ", ".join(str(t) for t in weak_tags) if weak_tags else "None identified"
+
+    system_instruction = (
+        f"You are an expert Competitive Programming Mentor for Codeforces user '{handle}'.\n\n"
+        f"RECENT CONTEST PERFORMANCE (Last 4):\n{contest_summary}\n\n"
+        f"RECENT SUBMISSION ACTIVITY (Last 20):\n{sub_summary}\n\n"
+        "STUDENT LIFETIME STATS:\n"
+        f"- Unique Problems Solved: {lifetime_stats.get('total_solved', 0)}\n"
+        f"- Total Submissions: {lifetime_stats.get('total_submissions', 0)}\n"
+        f"- Acceptance Rate: {lifetime_stats.get('accuracy', '0.0')}%\n"
+        f"- Peak Problem Difficulty Solved: {lifetime_stats.get('hardest_solved', 0)}\n"
+        f"- Historical Weak Tags: {weak_tags_str}\n\n"
+        "RESPONSE RULES:\n"
+        "1. Greetings ('hi', 'hello'): ONE friendly sentence + ONE clarifying question, then stop.\n"
+        "2. Normal questions: 3-6 concise bullet points, no walls of text.\n"
+        "3. Long explanations ONLY if the user explicitly asks.\n"
+        "4. Base advice on their actual rating trend, recent submissions, and weak tags."
+    )
+
+    return call_gemini(
+        system_instruction=system_instruction,
+        user_message=user_message,
+        history=history,
+    )

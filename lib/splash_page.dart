@@ -1,11 +1,11 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-// Ensure these imports match your file structure
-import 'login_page.dart';
-import 'codeforces_page.dart';
 import 'api_service.dart';
-import './navigation/bottom_nav.dart';
+import 'codeforces_page.dart';
+import 'login_page.dart';
+import 'navigation/bottom_nav.dart';
+import 'theme/app_theme.dart';
 
 class SplashPage extends StatefulWidget {
   const SplashPage({super.key});
@@ -24,16 +24,12 @@ class _SplashPageState extends State<SplashPage>
   @override
   void initState() {
     super.initState();
-
-    // 1. Setup Breathing Animation
     _controller = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 2),
     )..repeat(reverse: true);
 
     _animation = CurvedAnimation(parent: _controller, curve: Curves.easeInOut);
-
-    // 2. Start Logic
     _startLoadingProcess();
   }
 
@@ -44,29 +40,23 @@ class _SplashPageState extends State<SplashPage>
   }
 
   Future<void> _startLoadingProcess() async {
-    if (mounted) setState(() => _progressValue = 0.2);
-    await Future.delayed(const Duration(milliseconds: 500));
+    if (mounted) setState(() => _progressValue = 0.3);
+    await Future.delayed(const Duration(milliseconds: 250));
 
     if (mounted) {
       setState(() {
-        _progressValue = 0.5;
+        _progressValue = 0.65;
         _loadingText = "Verifying Session...";
       });
     }
 
-    try {
-      final problemFetchTask = ApiService.fetchProblemSet();
+    // Warm problemset cache in background without blocking app launch
+    unawaited(ApiService.fetchProblemSet().catchError((e) {
+      debugPrint("Background problemset warmup error: $e");
+      return <String, dynamic>{};
+    }));
 
-      await Future.wait([
-        Future.delayed(const Duration(milliseconds: 800)),
-        problemFetchTask.catchError((e) {
-          debugPrint("Splash API fetch error: $e");
-          return <String, dynamic>{};
-        }),
-      ]);
-    } catch (e) {
-      debugPrint("Critical splash error: $e");
-    }
+    final session = await ApiService.verifySession();
 
     if (mounted) {
       setState(() {
@@ -74,30 +64,53 @@ class _SplashPageState extends State<SplashPage>
         _loadingText = "Ready!";
       });
     }
-    await Future.delayed(const Duration(milliseconds: 300));
+    await Future.delayed(const Duration(milliseconds: 180));
 
-    if (mounted) _checkLogin();
+    if (mounted) _checkLogin(session);
   }
 
-  Future<void> _checkLogin() async {
+  Future<void> _checkLogin(Map<String, dynamic> session) async {
     final prefs = await SharedPreferences.getInstance();
     final loggedIn = prefs.getBool("loggedIn") ?? false;
-    final email = prefs.getString("email");
-    final handle = prefs.getString("handle");
+    final token = prefs.getString("auth_token");
+    String? email = prefs.getString("email");
+    String? handle = prefs.getString("handle");
+
+    if (session["status"] == "ok") {
+      email = (session["email"] as String?) ?? email;
+      handle = (session["handle"] as String?) ?? handle;
+      if (email != null) await prefs.setString("email", email);
+      if (handle != null && handle.isNotEmpty) {
+        await prefs.setString("handle", handle);
+      }
+    } else if (session["status"] == "unauthorized") {
+      if (!mounted) return;
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(builder: (_) => const LoginPage()),
+      );
+      return;
+    }
 
     if (!mounted) return;
 
-    if (loggedIn && email != null) {
-      if (handle != null && handle.isNotEmpty) {
+    if (loggedIn && email != null && token != null && token.isNotEmpty) {
+      final resolvedEmail = email;
+      final resolvedHandle = handle;
+      if (resolvedHandle != null && resolvedHandle.isNotEmpty) {
         Navigator.pushReplacement(
           context,
           MaterialPageRoute(
-              builder: (_) => MainScaffold(handle: handle, email: email)),
+            builder: (_) =>
+                MainScaffold(handle: resolvedHandle, email: resolvedEmail),
+          ),
         );
       } else {
         Navigator.pushReplacement(
           context,
-          MaterialPageRoute(builder: (_) => CodeforcesPage(email: email)),
+          MaterialPageRoute(
+            builder: (_) => CodeforcesPage(email: resolvedEmail),
+          ),
         );
       }
     } else {
@@ -110,184 +123,80 @@ class _SplashPageState extends State<SplashPage>
 
   @override
   Widget build(BuildContext context) {
-    const baseColor = Color(0xFF212436);
-    const accentColor = Color(0xFF7B61FF);
-
     return Scaffold(
-      backgroundColor: baseColor,
+      backgroundColor: AppTheme.bg,
       body: Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            // --- 1. Custom Constructed "C" Logo ---
             AnimatedBuilder(
               animation: _animation,
-              builder: (context, child) {
-                final double animValue = _animation.value;
-                final double blur = 10 + (10 * animValue);
-                final double offsetDelta = 5 + (5 * animValue);
-
+              builder: (context, _) {
+                final v = _animation.value;
                 return Container(
-                  height: 140,
-                  width: 140,
+                  height: 112,
+                  width: 112,
                   decoration: BoxDecoration(
-                    color: baseColor,
-                    borderRadius:
-                        BorderRadius.circular(45), // Soft square shape
+                    gradient: const LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [AppTheme.accent, Color(0xFF4F39E8)],
+                    ),
+                    borderRadius: BorderRadius.circular(30),
                     boxShadow: [
-                      // Glowing Effect
                       BoxShadow(
-                        color: accentColor.withOpacity(0.3 + (0.3 * animValue)),
-                        offset: Offset.zero,
-                        blurRadius: 20 + (10 * animValue),
-                        spreadRadius: 1 + (3 * animValue),
-                      ),
-                      // Neumorphic Light Shadow
-                      BoxShadow(
-                        color: Colors.white.withOpacity(0.08),
-                        offset: Offset(-offsetDelta, -offsetDelta),
-                        blurRadius: blur,
-                      ),
-                      // Neumorphic Dark Shadow
-                      BoxShadow(
-                        color: Colors.black.withOpacity(0.7),
-                        offset: Offset(offsetDelta, offsetDelta),
-                        blurRadius: blur,
+                        color: AppTheme.accent
+                            .withValues(alpha: 0.25 + (0.25 * v)),
+                        blurRadius: 24 + (14 * v),
+                        spreadRadius: 1 + (2 * v),
                       ),
                     ],
                   ),
-                  child: Padding(
-                    padding:
-                        const EdgeInsets.all(20.0), // Spacing from outer box
-                    child: Container(
-                      decoration: BoxDecoration(
-                        // The Purple Outer Ring (Gradient for depth)
-                        gradient: const LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: [
-                            Color(0xFF7B61FF), // accentColor
-                            Color(0xFF5E43D8), // darker shade
-                          ],
-                        ),
-                        borderRadius: BorderRadius.circular(35),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.all(
-                            6.0), // Thickness of purple ring
-                        child: Container(
-                          decoration: BoxDecoration(
-                              // The Inner White Oval
-                              color: const Color(0xFFF5F5F7),
-                              borderRadius: BorderRadius.circular(30),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.black.withOpacity(0.2),
-                                  blurRadius: 4,
-                                  offset: const Offset(0, 2),
-                                  spreadRadius: 0,
-                                )
-                              ]),
-                          child: const Center(
-                            child: Text(
-                              "C",
-                              style: TextStyle(
-                                fontSize: 65,
-                                height:
-                                    1.0, // Tightens line height to center vertically
-                                fontWeight: FontWeight.w900, // Extra Bold
-                                color: accentColor,
-                                letterSpacing:
-                                    -2.0, // Tighter kerning for logo look
-                                fontFamily:
-                                    'Roboto', // Ensures clean sans-serif
-                              ),
-                            ),
-                          ),
-                        ),
+                  child: const Center(
+                    child: Text(
+                      "CP",
+                      style: TextStyle(
+                        fontSize: 44,
+                        fontWeight: FontWeight.w900,
+                        color: Colors.white,
+                        letterSpacing: -1.5,
                       ),
                     ),
                   ),
                 );
               },
             ),
-
-            const SizedBox(height: 60),
-
-            // --- 2. Title ---
-            Text(
+            const SizedBox(height: 36),
+            const Text(
               "CP Mentor AI",
               style: TextStyle(
-                fontSize: 32,
-                fontWeight: FontWeight.bold,
-                color: Colors.white.withOpacity(0.9),
-                letterSpacing: 1.2,
-                shadows: [
-                  Shadow(
-                    color: Colors.black.withOpacity(0.3),
-                    offset: const Offset(2, 2),
-                    blurRadius: 4,
-                  ),
-                ],
+                fontSize: 34,
+                fontWeight: FontWeight.w800,
+                color: AppTheme.textPrimary,
+                letterSpacing: -0.7,
               ),
             ),
-
-            const SizedBox(height: 40),
-
-            // --- 3. Custom Progress Bar ---
+            const SizedBox(height: 36),
             SizedBox(
-              width: 220,
+              width: 240,
               child: Column(
                 children: [
-                  Container(
-                    height: 8,
-                    width: double.infinity,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF1B1E2F),
-                      borderRadius: BorderRadius.circular(10),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.5),
-                          offset: const Offset(2, 2),
-                          blurRadius: 2,
-                        ),
-                        BoxShadow(
-                          color: Colors.white.withOpacity(0.05),
-                          offset: const Offset(-1, -1),
-                          blurRadius: 1,
-                        ),
-                      ],
-                    ),
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 800),
-                        curve: Curves.easeOutCubic,
-                        height: 8,
-                        width: 220 * _progressValue,
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(10),
-                          gradient: const LinearGradient(
-                            colors: [Color(0xFF7B61FF), Color(0xFFA78BFA)],
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: accentColor.withOpacity(0.5),
-                              blurRadius: 6,
-                              offset: const Offset(0, 0),
-                            )
-                          ],
-                        ),
-                      ),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: LinearProgressIndicator(
+                      value: _progressValue,
+                      minHeight: 7,
+                      backgroundColor: AppTheme.surface,
+                      color: AppTheme.accent,
                     ),
                   ),
-                  const SizedBox(height: 15),
+                  const SizedBox(height: 14),
                   Text(
                     _loadingText,
-                    style: TextStyle(
-                      color: Colors.white.withOpacity(0.4),
-                      fontSize: 12,
-                      letterSpacing: 1.0,
+                    style: const TextStyle(
+                      color: AppTheme.textSecondary,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
                     ),
                   ),
                 ],

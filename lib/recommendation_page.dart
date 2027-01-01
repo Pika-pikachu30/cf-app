@@ -1,11 +1,20 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'api_service.dart';
 import 'problem_details_page.dart';
+import 'services/cf_repository.dart';
+import 'theme/app_theme.dart';
 
 class RecommendationsPage extends StatefulWidget {
   final String handle;
-  const RecommendationsPage({super.key, required this.handle});
+  final bool embedded;
+
+  const RecommendationsPage({
+    super.key,
+    required this.handle,
+    this.embedded = false,
+  });
 
   @override
   State<RecommendationsPage> createState() => _RecommendationsPageState();
@@ -14,226 +23,153 @@ class RecommendationsPage extends StatefulWidget {
 class _RecommendationsPageState extends State<RecommendationsPage> {
   bool loading = true;
   bool usingAi = false;
-  bool isSearching = false; // New: track manual search state
+  bool isSearching = false;
   List<Map<String, dynamic>> finalProblems = [];
+  List<UpsolveTarget> upsolveQueue = [];
   List<String> weakTags = [];
 
   final TextEditingController _contestController = TextEditingController();
-  String _selectedIndex = 'A';
-  final List<String> _indexOptions = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
+  final TextEditingController _indexController =
+      TextEditingController(text: 'A');
 
   @override
   void initState() {
     super.initState();
+    CfRepository.version.addListener(_onRepoUpdate);
     _engineStart();
   }
 
-  // ... (Your existing _analyzeWeaknesses and _engineStart functions) ...
-  void _analyzeWeaknesses(List<dynamic> submissions) {
-    Map<String, int> tagSolved = {};
-    Map<String, int> tagTotal = {};
-    for (var s in submissions) {
-      final tags = s['problem']['tags'] as List? ?? [];
-      for (var t in tags) {
-        String tag = t.toString();
-        tagTotal[tag] = (tagTotal[tag] ?? 0) + 1;
-        if (s['verdict'] == 'OK') tagSolved[tag] = (tagSolved[tag] ?? 0) + 1;
-      }
-    }
-    List<String> sortedTags =
-        tagTotal.keys.where((t) => tagTotal[t]! >= 3).toList();
-    sortedTags.sort((a, b) {
-      double rateA = (tagSolved[a] ?? 0) / tagTotal[a]!;
-      double rateB = (tagSolved[b] ?? 0) / tagTotal[b]!;
-      return rateA.compareTo(rateB);
-    });
+  @override
+  void dispose() {
+    CfRepository.version.removeListener(_onRepoUpdate);
+    _contestController.dispose();
+    _indexController.dispose();
+    super.dispose();
+  }
+
+  void _onRepoUpdate() {
+    if (mounted) _engineStart();
+  }
+
+  Future<void> _engineStart({bool forceRefresh = false}) async {
     if (mounted) {
       setState(() {
-        weakTags = sortedTags.take(3).toList();
-        if (weakTags.isEmpty) weakTags = ["greedy", "implementation", "math"];
+        loading = true;
+        usingAi = false;
       });
     }
-  }
 
-  Future<void> _engineStart() async {
     try {
-      final userData = await ApiService.fetchCodeforcesUser(widget.handle);
-      final submissions = await ApiService.fetchSubmissions(widget.handle);
-      if (userData == null) throw Exception("User not found");
-      _analyzeWeaknesses(submissions);
-      final problemData = await ApiService.fetchProblemSet();
-      if (problemData.isEmpty || problemData['result'] == null)
-        throw Exception("Problem set unavailable");
-      final Map<String, dynamic> result =
-          Map<String, dynamic>.from(problemData['result']);
-      final List allProblems = result['problems'];
-      int currentRating = userData['rating'] ?? 1000;
-      final solvedIds = submissions
-          .where((s) => s['verdict'] == 'OK')
-          .map((s) => "${s['problem']['contestId']}${s['problem']['index']}")
-          .toSet();
-      final candidates = allProblems
-          .where((p) {
-            int pRating = p['rating'] ?? 0;
-            bool ratingMatch = pRating >= (currentRating - 100) &&
-                pRating <= (currentRating + 200);
-            bool notSolved =
-                !solvedIds.contains("${p['contestId']}${p['index']}");
-            return ratingMatch && notSolved;
-          })
-          .take(30)
-          .toList();
-      if (mounted) setState(() => usingAi = true);
-      final aiSelection = await ApiService.getAiRecommendations(
-          candidates, weakTags, currentRating);
+      final results = await Future.wait([
+        CfRepository.load(widget.handle, forceRefresh: forceRefresh),
+        ApiService.fetchProblemSet(),
+      ]);
+
+      final profile = results[0] as CfProfileData;
+      final problemData = results[1] as Map<String, dynamic>;
+
+      final derivedWeakTags = profile.weakestTopics.map((t) => t.tag).toList();
+      final activeWeakTags = derivedWeakTags.isNotEmpty
+          ? derivedWeakTags
+          : ["greedy", "implementation", "math"];
+
+      final currentRating = profile.rating ?? 1000;
+      // Target sweet spot: [rating, rating + 200] (or [800, 1200] for unrated/low)
+      final minTarget = math.max(800, (currentRating ~/ 100) * 100);
+      final maxTarget = minTarget + 200;
+
+      final List allProblems =
+          (problemData['result']?['problems'] as List?) ?? [];
+
+      // Prioritize unsolved problems matching weak tags first, then shuffle for freshness
+      final weakMatches = <Map<String, dynamic>>[];
+      final ratingMatches = <Map<String, dynamic>>[];
+      final weakSet = activeWeakTags.toSet();
+
+      for (final raw in allProblems) {
+        final p = Map<String, dynamic>.from(raw as Map);
+        final pRating = (p['rating'] as num?)?.toInt();
+        if (pRating == null || pRating < minTarget || pRating > maxTarget) {
+          continue;
+        }
+        final key = "${p['contestId']}-${p['index']}";
+        if (profile.solvedIds.contains(key)) continue;
+
+        final tags = (p['tags'] as List? ?? []).map((e) => e.toString());
+        if (tags.any(weakSet.contains)) {
+          weakMatches.add(p);
+        } else {
+          ratingMatches.add(p);
+        }
+      }
+
+      final rand = math.Random();
+      weakMatches.shuffle(rand);
+      ratingMatches.shuffle(rand);
+
+      final candidates = <Map<String, dynamic>>[
+        ...weakMatches.take(20),
+        ...ratingMatches.take(10),
+      ];
+
       if (mounted) {
         setState(() {
-          if (aiSelection.isNotEmpty) {
-            finalProblems = List<Map<String, dynamic>>.from(aiSelection);
-          } else {
-            finalProblems = candidates.take(5).map((p) {
-              return Map<String, dynamic>.from(p)
-                ..['aiReason'] = 'Recommended based on your rating.';
-            }).toList();
-          }
-          loading = false;
+          weakTags = activeWeakTags;
+          upsolveQueue = profile.upsolveTargets.take(5).toList();
+          usingAi = true;
         });
       }
-    } catch (e) {
-      if (mounted) setState(() => loading = false);
+
+      final aiSelection = candidates.isNotEmpty
+          ? await ApiService.getAiRecommendations(
+              candidates, activeWeakTags, currentRating)
+          : <Map<String, dynamic>>[];
+
+      if (!mounted) return;
+      setState(() {
+        if (aiSelection.isNotEmpty) {
+          finalProblems = List<Map<String, dynamic>>.from(aiSelection);
+        } else {
+          finalProblems = candidates.take(6).map((p) {
+            final matched = (p['tags'] as List? ?? [])
+                .map((e) => e.toString())
+                .where(weakSet.contains)
+                .toList();
+            final reason = matched.isNotEmpty
+                ? "Targets your focus topic (${matched.join(', ')}) at rating ${p['rating']}."
+                : "Stretch problem near your current rating ($minTarget–$maxTarget).";
+            return Map<String, dynamic>.from(p)..['aiReason'] = reason;
+          }).toList();
+        }
+        loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => loading = false);
     }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFF0F1023),
-      appBar: AppBar(
-          title: const Text("Problems"),
-          backgroundColor: Colors.transparent,
-          elevation: 0),
-      body: loading
-          ? Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  const CircularProgressIndicator(color: Color(0xFF7B61FF)),
-                  const SizedBox(height: 20),
-                  Text(
-                      usingAi
-                          ? "AI is curating your list..."
-                          : "Analyzing profile...",
-                      style: const TextStyle(color: Colors.white54)),
-                ],
-              ),
-            )
-          : RefreshIndicator(
-              onRefresh: _engineStart,
-              child: ListView(
-                padding: const EdgeInsets.all(20),
-                children: [
-                  _buildManualSearch(),
-                  const SizedBox(height: 25),
-                  if (weakTags.isNotEmpty) _buildWeaknessHeader(),
-                  const Text("Recommended for You",
-                      style: TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.white)),
-                  const SizedBox(height: 15),
-                  ...finalProblems.map((p) => _buildAiProblemCard(p)),
-                ],
-              ),
-            ),
-    );
-  }
-
-  Widget _buildManualSearch() {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF1B1D3A),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white10),
-      ),
-      child: Column(
-        children: [
-          Row(
-            children: [
-              Expanded(
-                flex: 2,
-                child: TextFormField(
-                  controller: _contestController,
-                  style: const TextStyle(color: Colors.white),
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                  decoration: InputDecoration(
-                    labelText: "Contest ID",
-                    labelStyle: const TextStyle(color: Colors.white54),
-                    filled: true,
-                    fillColor: Colors.black26,
-                    border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                flex: 1,
-                child: DropdownButtonFormField<String>(
-                  value: _selectedIndex,
-                  dropdownColor: const Color(0xFF1B1D3A),
-                  style: const TextStyle(color: Colors.white),
-                  decoration: InputDecoration(
-                    labelText: "Index",
-                    filled: true,
-                    fillColor: Colors.black26,
-                    border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none),
-                  ),
-                  items: _indexOptions
-                      .map((i) => DropdownMenuItem(value: i, child: Text(i)))
-                      .toList(),
-                  onChanged: (v) => setState(() => _selectedIndex = v!),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton(
-              onPressed: isSearching ? null : _handleManualSearch,
-              style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF7B61FF)),
-              child: isSearching
-                  ? const SizedBox(
-                      height: 20,
-                      width: 20,
-                      child: CircularProgressIndicator(
-                          color: Colors.white, strokeWidth: 2))
-                  : const Text("View Problem",
-                      style: TextStyle(color: Colors.white)),
-            ),
-          ),
-        ],
-      ),
-    );
   }
 
   Future<void> _handleManualSearch() async {
-    if (_contestController.text.isEmpty) return;
+    final cidText = _contestController.text.trim();
+    final idxText = _indexController.text.trim().toUpperCase();
+    if (cidText.isEmpty || idxText.isEmpty) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text("Enter both Contest ID and Problem Index (e.g. 1900 C1)"),
+            backgroundColor: AppTheme.danger,
+          ),
+        );
+      return;
+    }
+
+    final cid = int.tryParse(cidText);
+    if (cid == null || cid <= 0) return;
 
     setState(() => isSearching = true);
-
-    int cid = int.parse(_contestController.text);
-    String idx = _selectedIndex.toUpperCase();
-
-    // Fetch correct metadata from Codeforces before navigating
-    final metadata = await ApiService.fetchProblemMetadata(cid, idx);
-
+    final metadata = await ApiService.fetchProblemMetadata(cid, idxText);
+    if (!mounted) return;
     setState(() => isSearching = false);
 
     if (metadata != null) {
@@ -244,153 +180,366 @@ class _RecommendationsPageState extends State<RecommendationsPage> {
         ),
       );
     } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-            content: Text("Problem not found. Check Contest ID/Index.")),
-      );
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text("Problem $cid$idxText not found on Codeforces."),
+            backgroundColor: AppTheme.danger,
+          ),
+        );
     }
   }
 
-  Widget _buildWeaknessHeader() {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      margin: const EdgeInsets.only(bottom: 20),
-      decoration: BoxDecoration(
-        color: Colors.orange.withOpacity(0.1),
-        borderRadius: BorderRadius.circular(15),
-        border: Border.all(color: Colors.orange.withOpacity(0.3)),
+  @override
+  Widget build(BuildContext context) {
+    final body = loading
+        ? Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const CircularProgressIndicator(color: AppTheme.accent),
+                const SizedBox(height: 16),
+                Text(
+                  usingAi
+                      ? "Curating problems for your weak topics..."
+                      : "Analyzing profile & loading problemset...",
+                  style: const TextStyle(
+                      color: AppTheme.textSecondary, fontSize: 15),
+                ),
+              ],
+            ),
+          )
+        : RefreshIndicator(
+            color: AppTheme.accent,
+            backgroundColor: AppTheme.surface,
+            onRefresh: () => _engineStart(forceRefresh: true),
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 112),
+              children: [
+                _buildManualSearch(),
+                const SizedBox(height: 20),
+
+                // Dedicated Upsolving Queue
+                if (upsolveQueue.isNotEmpty) ...[
+                  const SectionHeader(title: "Upsolve Queue"),
+                  const SizedBox(height: 12),
+                  ...upsolveQueue.map(_buildUpsolveCard),
+                  const SizedBox(height: 24),
+                ],
+
+                if (weakTags.isNotEmpty) _buildWeaknessHeader(),
+                SectionHeader(
+                  title: "For You",
+                  trailing: TextButton.icon(
+                    onPressed: () => _engineStart(),
+                    icon: const Icon(Icons.shuffle_rounded,
+                        size: 18, color: AppTheme.accentSoft),
+                    label: const Text("Shuffle",
+                        style: TextStyle(
+                            color: AppTheme.accentSoft,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700)),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                if (finalProblems.isEmpty)
+                  const AppCard(
+                    child: EmptyStateView(
+                      icon: Icons.explore_off_rounded,
+                      title: "No Recommendations Ready",
+                      subtitle: "Pull down to refresh the Codeforces problemset.",
+                    ),
+                  )
+                else
+                  ...finalProblems.map(_buildAiProblemCard),
+              ],
+            ),
+          );
+
+    if (widget.embedded) return body;
+    return Scaffold(
+      appBar: AppBar(title: const Text("Practice")),
+      body: body,
+    );
+  }
+
+  Widget _buildManualSearch() {
+    return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            "Find Problem",
+            style: TextStyle(
+              color: AppTheme.textPrimary,
+              fontWeight: FontWeight.w800,
+              fontSize: 17,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                flex: 3,
+                child: TextField(
+                  controller: _contestController,
+                  style: const TextStyle(color: AppTheme.textPrimary),
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  decoration: InputDecoration(
+                    labelText: "Contest ID",
+                    hintText: "e.g. 1900",
+                    labelStyle: const TextStyle(color: AppTheme.textSecondary),
+                    hintStyle: const TextStyle(color: AppTheme.textMuted),
+                    filled: true,
+                    fillColor: AppTheme.bg,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: AppTheme.border),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: AppTheme.border),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                flex: 2,
+                child: TextField(
+                  controller: _indexController,
+                  textCapitalization: TextCapitalization.characters,
+                  style: const TextStyle(color: AppTheme.textPrimary),
+                  decoration: InputDecoration(
+                    labelText: "Index",
+                    hintText: "C1",
+                    labelStyle: const TextStyle(color: AppTheme.textSecondary),
+                    hintStyle: const TextStyle(color: AppTheme.textMuted),
+                    filled: true,
+                    fillColor: AppTheme.bg,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: AppTheme.border),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: AppTheme.border),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              SizedBox(
+                height: 52,
+                child: ElevatedButton(
+                  onPressed: isSearching ? null : _handleManualSearch,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.accent,
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12)),
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                  ),
+                  child: isSearching
+                      ? const SizedBox(
+                          height: 18,
+                          width: 18,
+                          child: CircularProgressIndicator(
+                              color: Colors.white, strokeWidth: 2),
+                        )
+                      : const Icon(Icons.search_rounded),
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
+    );
+  }
+
+  Widget _buildUpsolveCard(UpsolveTarget u) {
+    return AppCard(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(14),
+      borderColor: AppTheme.warning.withValues(alpha: 0.35),
+      onTap: () {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => ProblemDetailsPage(problem: u.toProblemMap()),
+          ),
+        );
+      },
       child: Row(
         children: [
-          const Icon(Icons.warning_amber_rounded, color: Colors.orange),
-          const SizedBox(width: 12),
+          Container(
+            width: 46,
+            height: 46,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: AppTheme.warning.withValues(alpha: 0.15),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Text(
+              u.index,
+              style: AppTheme.mono(
+                color: AppTheme.warning,
+                fontWeight: FontWeight.w700,
+                fontSize: 17,
+              ),
+            ),
+          ),
+          const SizedBox(width: 14),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text("Identified Weaknesses",
-                    style: TextStyle(
-                        color: Colors.orange, fontWeight: FontWeight.bold)),
-                Text(weakTags.join(", ").toUpperCase(),
-                    style:
-                        const TextStyle(color: Colors.white70, fontSize: 12)),
+                Text(
+                  "${u.contestId}${u.index} · ${u.name}",
+                  style: const TextStyle(
+                    color: AppTheme.textPrimary,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 15.5,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  "${AppTheme.shortVerdict(u.lastVerdict)} · ${u.failedAttempts}x",
+                  style: const TextStyle(
+                      color: AppTheme.textSecondary, fontSize: 13),
+                ),
               ],
             ),
-          )
+          ),
+          if (u.rating != null) ...[
+            const SizedBox(width: 8),
+            RatingBadge(rating: u.rating, fontSize: 13),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildWeaknessHeader() {
+    return Container(
+      padding: const EdgeInsets.all(13),
+      margin: const EdgeInsets.only(bottom: 16),
+      decoration: BoxDecoration(
+        color: AppTheme.warning.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppTheme.warning.withValues(alpha: 0.3)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.track_changes_rounded,
+              color: AppTheme.warning, size: 20),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  "Focus Tags",
+                  style: TextStyle(
+                    color: AppTheme.warning,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 13.5,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  weakTags.join(" · ").toUpperCase(),
+                  style: const TextStyle(
+                    color: AppTheme.textSecondary,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );
   }
 
   Widget _buildAiProblemCard(Map<String, dynamic> p) {
-    // Extract tags properly
-    List tags = p['tags'] as List? ?? [];
+    final List tags = p['tags'] as List? ?? [];
+    final rating = (p['rating'] as num?)?.toInt();
 
-    return Container(
-      margin: const EdgeInsets.only(bottom: 16),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF1B1D3A),
-        borderRadius: BorderRadius.circular(20),
-        boxShadow: [
-          BoxShadow(
-              color: Colors.black.withOpacity(0.2),
-              blurRadius: 10,
-              offset: const Offset(0, 5))
-        ],
+    return AppCard(
+      margin: const EdgeInsets.only(bottom: 12),
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => ProblemDetailsPage(problem: p)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // --- Header: Name and Rating ---
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Expanded(
                 child: Text(
-                  "${p['index']}. ${p['name']}",
+                  "${p['contestId']}${p['index']} · ${p['name']}",
                   style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.white),
-                ),
-              ),
-              Chip(
-                label: Text("${p['rating'] ?? '?'}",
-                    style: const TextStyle(fontSize: 11, color: Colors.white)),
-                backgroundColor: const Color(0xFF7B61FF).withOpacity(0.2),
-              )
-            ],
-          ),
-
-          // --- Tags ---
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 6,
-            children: tags
-                .take(3)
-                .map((tag) => Text(
-                      "#$tag",
-                      style: const TextStyle(
-                          color: Color(0xFF7B61FF),
-                          fontSize: 12,
-                          fontWeight: FontWeight.w500),
-                    ))
-                .toList(),
-          ),
-
-          const SizedBox(height: 12),
-
-          // --- AI Reason Box ---
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: const Color(0xFF7B61FF).withOpacity(0.05),
-              borderRadius: BorderRadius.circular(10),
-              border:
-                  Border.all(color: const Color(0xFF7B61FF).withOpacity(0.2)),
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Icon(Icons.auto_awesome,
-                    size: 16, color: Color(0xFF7B61FF)),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    p['aiReason'] ??
-                        "Recommended based on your recent activity.",
-                    style: const TextStyle(
-                        color: Colors.white70,
-                        fontSize: 13,
-                        fontStyle: FontStyle.italic),
+                    fontSize: 16.5,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.textPrimary,
                   ),
                 ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 15),
-
-          // --- Action Button ---
-          SizedBox(
-            width: double.infinity,
-            height: 45,
-            child: ElevatedButton(
-              onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                      builder: (_) => ProblemDetailsPage(problem: p))),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF7B61FF),
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12)),
               ),
-              child: const Text("View & Solve",
-                  style: TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(width: 8),
+              RatingBadge(rating: rating, fontSize: 13),
+            ],
+          ),
+          if (tags.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: tags
+                  .take(4)
+                  .map(
+                    (tag) => Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: AppTheme.bg,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                            color: AppTheme.border.withValues(alpha: 0.75)),
+                      ),
+                      child: Text(
+                        "#$tag",
+                        style: const TextStyle(
+                          color: AppTheme.accentSoft,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  )
+                  .toList(),
             ),
-          )
+          ],
+          if (p['aiReason'] != null &&
+              p['aiReason'].toString().trim().isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text(
+              p['aiReason'].toString(),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: AppTheme.textSecondary,
+                fontSize: 13.5,
+                height: 1.4,
+              ),
+            ),
+          ],
         ],
       ),
     );

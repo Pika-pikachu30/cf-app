@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
-import 'api_service.dart';
-import 'ai_hint_page.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'ai_hint_page.dart';
+import 'api_service.dart';
+import 'theme/app_theme.dart';
 
 class ProblemDetailsPage extends StatefulWidget {
   final Map<String, dynamic> problem;
@@ -18,12 +19,33 @@ class _ProblemDetailsPageState extends State<ProblemDetailsPage> {
   @override
   void initState() {
     super.initState();
-    // Start fetching the AI summary as soon as the page is initialized
     _summaryFuture = ApiService.getProblemSummary(
       widget.problem['name'] ?? 'Unknown Problem',
-      widget.problem['contestId'] ?? 0,
-      widget.problem['index'] ?? '',
+      (widget.problem['contestId'] as num?)?.toInt() ?? 0,
+      widget.problem['index']?.toString() ?? '',
     );
+  }
+
+  Future<void> _launchProblemStatement() async {
+    final contestId = widget.problem['contestId'];
+    final index = widget.problem['index'];
+    if (contestId == null || index == null || index.toString().isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Problem URL unavailable")),
+        );
+      }
+      return;
+    }
+    final url =
+        Uri.parse("https://codeforces.com/contest/$contestId/problem/$index");
+    if (!await launchUrl(url, mode: LaunchMode.externalApplication)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Could not open Codeforces statement")),
+        );
+      }
+    }
   }
 
   Future<void> _launchEditorial() async {
@@ -41,231 +63,219 @@ class _ProblemDetailsPageState extends State<ProblemDetailsPage> {
 
   @override
   Widget build(BuildContext context) {
+    final rating = (widget.problem['rating'] as num?)?.toInt();
+    final List<dynamic> tags = widget.problem['tags'] ?? [];
+
     return Scaffold(
-      backgroundColor: const Color(0xFF0F1023),
-      appBar: AppBar(
-        title: const Text("Problem Analysis"),
-        backgroundColor: const Color(0xFF1B1D3A),
-        elevation: 0,
-        centerTitle: true,
-      ),
+      appBar: AppBar(title: const Text("Problem Analysis")),
       body: Column(
         children: [
           Expanded(
             child: SingleChildScrollView(
-              padding: const EdgeInsets.all(20.0),
+              padding: const EdgeInsets.all(18),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // --- Header Section ---
-                  _buildHeader(),
-                  const SizedBox(height: 30),
-
-                  // --- AI Summary Section ---
-                  const Text(
-                    "AI EXPLANATION",
-                    style: TextStyle(
-                      color: Color(0xFF7B61FF),
-                      fontWeight: FontWeight.bold,
-                      fontSize: 12,
-                      letterSpacing: 1.5,
+                  AppCard(
+                    child: Column(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(16),
+                          decoration: BoxDecoration(
+                            color: AppTheme.accent.withValues(alpha: 0.14),
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(Icons.code_rounded,
+                              size: 36, color: AppTheme.accentSoft),
+                        ),
+                        const SizedBox(height: 14),
+                        Text(
+                          widget.problem['name']?.toString() ?? 'Problem',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            fontSize: 25,
+                            fontWeight: FontWeight.w800,
+                            color: AppTheme.textPrimary,
+                            letterSpacing: -0.4,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            RatingBadge(
+                              rating: rating,
+                              label: rating != null
+                                  ? "Rating $rating"
+                                  : "Unrated",
+                              fontSize: 13.5,
+                            ),
+                            const SizedBox(width: 10),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: AppTheme.bg,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: AppTheme.border),
+                              ),
+                              child: Text(
+                                "${widget.problem['contestId']}${widget.problem['index']}",
+                                style: AppTheme.mono(
+                                  color: AppTheme.textSecondary,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
                   ),
-                  const SizedBox(height: 12),
-                  _buildSummaryBox(),
-                  const SizedBox(height: 30),
-
-                  // --- Tags Section ---
-                  const Text(
-                    "ALGORITHMIC TAGS",
-                    style: TextStyle(
-                      color: Colors.white54,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 12,
-                      letterSpacing: 1.5,
+                  const SizedBox(height: 20),
+                  const SectionHeader(title: "Overview"),
+                  const SizedBox(height: 10),
+                  AppCard(
+                    child: FutureBuilder<String>(
+                      future: _summaryFuture,
+                      builder: (context, snapshot) {
+                        if (snapshot.connectionState ==
+                            ConnectionState.waiting) {
+                          return const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 16),
+                            child: Center(
+                              child: CircularProgressIndicator(
+                                  color: AppTheme.accent),
+                            ),
+                          );
+                        }
+                        return MarkdownBody(
+                          data: snapshot.data ?? "Summary unavailable.",
+                          styleSheet: MarkdownStyleSheet(
+                            p: const TextStyle(
+                              color: AppTheme.textSecondary,
+                              fontSize: 15.5,
+                              height: 1.6,
+                            ),
+                            strong: const TextStyle(
+                              color: AppTheme.textPrimary,
+                              fontWeight: FontWeight.w700,
+                            ),
+                            listBullet: const TextStyle(
+                                color: AppTheme.accentSoft, fontSize: 15.5),
+                          ),
+                        );
+                      },
                     ),
                   ),
-                  const SizedBox(height: 12),
-                  _buildTags(),
+                  if (tags.isNotEmpty) ...[
+                    const SizedBox(height: 20),
+                    const SectionHeader(title: "Tags"),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: tags
+                          .map(
+                            (tag) => Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 7),
+                              decoration: BoxDecoration(
+                                color: AppTheme.surface,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: AppTheme.border),
+                              ),
+                              child: Text(
+                                tag.toString(),
+                                style: const TextStyle(
+                                  color: AppTheme.textSecondary,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          )
+                          .toList(),
+                    ),
+                  ],
                 ],
               ),
             ),
           ),
-
-          // --- Bottom Action Buttons ---
-          _buildActionButtons(),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildHeader() {
-    return Center(
-      child: Column(
-        children: [
           Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: const Color(0xFF7B61FF).withOpacity(0.1),
-              shape: BoxShape.circle,
+            padding: const EdgeInsets.fromLTRB(18, 14, 18, 18),
+            decoration: const BoxDecoration(
+              color: AppTheme.surface,
+              border: Border(top: BorderSide(color: AppTheme.border)),
             ),
-            child: const Icon(Icons.psychology,
-                size: 48, color: Color(0xFF7B61FF)),
-          ),
-          const SizedBox(height: 16),
-          Text(
-            widget.problem['name'] ?? 'Loading...',
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-              fontSize: 26,
-              fontWeight: FontWeight.bold,
-              color: Colors.white,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-            decoration: BoxDecoration(
-              color: Colors.white.withOpacity(0.05),
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: Text(
-              "Rating: ${widget.problem['rating'] ?? 'Unrated'}  •  Difficulty: ${widget.problem['index']}",
-              style: const TextStyle(color: Colors.white54, fontSize: 14),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildSummaryBox() {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF1B1D3A),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withOpacity(0.05)),
-      ),
-      child: FutureBuilder<String>(
-        future: _summaryFuture,
-        builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return const Center(
-              child: Padding(
-                padding: EdgeInsets.symmetric(vertical: 20),
-                child: CircularProgressIndicator(color: Color(0xFF7B61FF)),
-              ),
-            );
-          } else if (snapshot.hasError || !snapshot.hasData) {
-            return const Text("Failed to load AI summary.",
-                style: TextStyle(color: Colors.white38));
-          }
-
-          // --- STABLE RENDERER ---
-          return MarkdownBody(
-            data: snapshot.data!,
-            styleSheet: MarkdownStyleSheet(
-              p: const TextStyle(
-                  color: Colors.white70, fontSize: 15, height: 1.6),
-              strong: const TextStyle(
-                  color: Color(0xFF7B61FF), fontWeight: FontWeight.bold),
-              listBullet: const TextStyle(color: Colors.white70),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _buildTags() {
-    final List<dynamic> tags = widget.problem['tags'] ?? [];
-    return Wrap(
-      spacing: 10,
-      runSpacing: 10,
-      children: tags.map((tag) {
-        return Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          decoration: BoxDecoration(
-            color: const Color(0xFF1B1D3A),
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: Colors.white.withOpacity(0.1)),
-          ),
-          child: Text(
-            tag.toString(),
-            style: const TextStyle(color: Colors.white70, fontSize: 13),
-          ),
-        );
-      }).toList(),
-    );
-  }
-
-  Widget _buildActionButtons() {
-    return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: const BoxDecoration(
-        color: Color(0xFF1B1D3A),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox(
-            width: double.infinity,
-            height: 54,
-            child: OutlinedButton.icon(
-              onPressed: _launchEditorial,
-              icon: const Icon(Icons.launch, size: 18),
-              label: const Text("Read Statement on Codeforces"),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: Colors.white,
-                side: BorderSide(color: Colors.white.withOpacity(0.1)),
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14)),
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            height: 54,
-            child: OutlinedButton.icon(
-              onPressed: _launchEditorial,
-              icon: const Icon(Icons.article, size: 18),
-              label: const Text("Find Editorial"),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: Colors.white,
-                side: BorderSide(color: Colors.white.withOpacity(0.1)),
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14)),
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            height: 56,
-            child: ElevatedButton.icon(
-              onPressed: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => AiHintPage(problem: widget.problem),
+            child: SafeArea(
+              top: false,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: _launchProblemStatement,
+                          icon: const Icon(Icons.launch_rounded, size: 16),
+                          label: const Text("Read Statement on Codeforces",
+                              overflow: TextOverflow.ellipsis),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: AppTheme.textPrimary,
+                            side: const BorderSide(color: AppTheme.border),
+                            padding: const EdgeInsets.symmetric(vertical: 13),
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12)),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      OutlinedButton.icon(
+                        onPressed: _launchEditorial,
+                        icon: const Icon(Icons.article_outlined, size: 16),
+                        label: const Text("Find Editorial"),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppTheme.textSecondary,
+                          side: const BorderSide(color: AppTheme.border),
+                          padding: const EdgeInsets.symmetric(
+                              vertical: 13, horizontal: 14),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12)),
+                        ),
+                      ),
+                    ],
                   ),
-                );
-              },
-              icon: const Icon(Icons.auto_awesome, color: Colors.white),
-              label: const Text(
-                "Ask AI for Hints",
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-              ),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF7B61FF),
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14)),
-                elevation: 0,
+                  const SizedBox(height: 10),
+                  PrimaryButton(
+                    height: 54,
+                    onTap: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => AiHintPage(problem: widget.problem),
+                        ),
+                      );
+                    },
+                    child: const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.auto_awesome_rounded,
+                            color: Colors.white, size: 20),
+                        SizedBox(width: 8),
+                        Text(
+                          "Ask AI for Hints",
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 16,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
